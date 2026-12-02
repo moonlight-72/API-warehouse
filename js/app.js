@@ -4,6 +4,7 @@ const KEY_SETTINGS = "axc_settings_v1";
 const KEY_PRICES = "axc_prices_v1";
 const KEY_READ_NOTICES = "axc_read_notices_v1";
 const KEY_CUSTOM_RATIOS = "axc_custom_ratios_v1"; 
+const KEY_REGISTRY_CACHE = "axc_registry_cache_v1";
 let REGISTRY = { notice: [], contact: [], presetGroups: [], presetTags: [], sites: [] };
 
 function defaultSettings() {
@@ -12,7 +13,7 @@ function defaultSettings() {
     wallpaper: { type: "none", value: "", opacity: 0.82, blur: 0 },
     textMode: "auto", 
     customTextColor: "#2d2b28", 
-    appName: "API小仓库", proxyUrl: "", 
+    appName: "藏山", proxyUrl: "", 
     groups: ["付费站", "公益站", "有签到", "限制签到", "生图站"],
     tags: ["试吃", "无试吃", "试吃不确定", "需邀请码", "关闭注册", "生图", "视频", "音频", "抗截断", "常用"],
     sortMode: "custom", collapsedGroups: [], filterCollapsed: true, regFilterCollapsed: true, modelFilterCollapsed: true
@@ -29,13 +30,15 @@ const store = {
   getReadNotices() { try { return JSON.parse(localStorage.getItem(KEY_READ_NOTICES) || "[]"); } catch { return []; } },
   saveReadNotices(ids) { localStorage.setItem(KEY_READ_NOTICES, JSON.stringify(ids)); },
   getCustomRatios() { try { return JSON.parse(localStorage.getItem(KEY_CUSTOM_RATIOS) || "{}"); } catch { return {}; } },
-  saveCustomRatios(r) { localStorage.setItem(KEY_CUSTOM_RATIOS, JSON.stringify(r)); }
+  saveCustomRatios(r) { localStorage.setItem(KEY_CUSTOM_RATIOS, JSON.stringify(r)); },
+  getRegistryCache() { try { return JSON.parse(localStorage.getItem(KEY_REGISTRY_CACHE) || "null"); } catch { return null; } },
+  saveRegistryCache(r) { localStorage.setItem(KEY_REGISTRY_CACHE, JSON.stringify(r)); }
 };
 
 const state = {
   sites: [], settings: defaultSettings(), modelPrices: [], currentTab: "warehouse",
   filterGroup: "all", filterTags: [], search: "", modelSearch: "",
-  providerFilter: [], priceTypeFilter: [], siteFilter: [],
+  providerFilter: [], priceTypeFilter: [], siteFilter: [], onlyStarred: false,
   regFilterGroup: "all", regFilterTags: [], regCollapsed: [],
   selectedMyIds: new Set(), selectedRegIds: new Set(),
   fetchDrawerGroup: "all", fetchDrawerSelectedIds: new Set(),
@@ -43,6 +46,7 @@ const state = {
 };
 
 let currentSettingsTemp = null;
+const APP_VERSION = "v1.2.4"; // 👈 版本号已升级
 
 function uid() { return "s_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
 function todayStr() { const d = new Date(); const p = n => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; }
@@ -75,24 +79,23 @@ function fallbackCopy(text) {
 }
 
 async function init() {
-  try { 
-    const res = await fetch('./registry.json'); 
-    if (res.ok) {
-      REGISTRY = await res.json();
-      if (REGISTRY.contact && !Array.isArray(REGISTRY.contact)) {
-        const newContact = [];
-        if (REGISTRY.contact.email) newContact.push({ label: '邮箱', value: REGISTRY.contact.email });
-        if (REGISTRY.contact.qq) newContact.push({ label: 'QQ', value: REGISTRY.contact.qq });
-        REGISTRY.contact = newContact;
-      }
-      if (!Array.isArray(REGISTRY.contact)) REGISTRY.contact = [];
-    }
-  } catch (err) {}
-
   state.settings = store.getSettings(); 
   state.sites = store.getSites(); 
   state.modelPrices = store.getPrices();
   state.customGroupRatios = store.getCustomRatios(); 
+  
+  const cachedReg = store.getRegistryCache();
+  if (cachedReg) {
+    REGISTRY = cachedReg;
+  }
+
+  if (REGISTRY.contact && !Array.isArray(REGISTRY.contact)) {
+    const newContact = [];
+    if (REGISTRY.contact.email) newContact.push({ label: '邮箱', value: REGISTRY.contact.email });
+    if (REGISTRY.contact.qq) newContact.push({ label: 'QQ', value: REGISTRY.contact.qq });
+    REGISTRY.contact = newContact;
+  }
+  if (!Array.isArray(REGISTRY.contact)) REGISTRY.contact = [];
 
   const today = todayStr(); let changed = false;
   state.sites.forEach(s => { if (s.todayCheckedIn && s.lastCheckinDate !== today) { s.todayCheckedIn = false; changed = true; } });
@@ -102,6 +105,136 @@ async function init() {
   renderGroupFilter(); renderTagFilter(); renderList(); renderRegistry(); renderModelList();
   updateFilterUI(); updateRegFilterUI(); updateModelFilterUI(); bindEvents();
   updateNoticeBadge();
+
+  fetchLatestRegistry(false);
+  setTimeout(checkAppUpdate, 2000);
+}
+
+async function checkAppUpdate(isManual = false) {
+  try {
+    let repoOwner = 'moonlight-72'; 
+    let repoName = 'API-warehouse';
+    
+    const overrideUrl = localStorage.getItem('axc_registry_override');
+    if (overrideUrl) {
+      try {
+        const u = new URL(overrideUrl);
+        const hostParts = u.hostname.split('.');
+        if (hostParts.length >= 3 && hostParts[1] === 'github') repoOwner = hostParts[0]; 
+        const pathParts = u.pathname.split('/').filter(Boolean);
+        if (pathParts.length > 0) repoName = pathParts[0]; 
+      } catch (e) {}
+    }
+
+    const res = await fetch(`https://api.github.com/repos/${repoOwner}/${repoName}/releases/latest`);
+    if (!res.ok) {
+      if (isManual) toast("当前暂无线上发行版或网络异常");
+      return;
+    }
+    const data = await res.json();
+    const latestVersion = data.tag_name; 
+    
+    if (latestVersion !== APP_VERSION) {
+      const downloadUrl = data.assets[0].browser_download_url; 
+      showUpdateDialog(latestVersion, downloadUrl);
+    } else {
+      if (isManual) toast("当前已是最新版本");
+    }
+  } catch (e) {
+    if (isManual) toast("检查更新出错");
+  }
+}
+
+function showUpdateDialog(newVer, downloadUrl) {
+  showModal(`
+    <h3>发现新版本 ${newVer}</h3>
+    <div style="font-size:14px; margin-bottom:20px; line-height:1.6;">
+      修复了已知问题并优化了体验，建议立即更新。
+    </div>
+    <div class="btn-row">
+      <button class="btn" onclick="closeModal()">稍后</button>
+      <button class="btn primary" onclick="window.open('${downloadUrl}', '_system'); closeModal();">立即更新</button>
+    </div>
+  `);
+}
+
+async function fetchLatestRegistry(showPopup = true) {
+  try {
+    let registryUrl = 'https://moonlight-72.github.io/API-warehouse/registry.json'; 
+    const overrideUrl = localStorage.getItem('axc_registry_override');
+    if (overrideUrl) registryUrl = overrideUrl;
+    
+    let res = await fetch(registryUrl + '?_=' + Date.now(), { cache: 'no-store' }).catch(() => null);
+    if (!res || !res.ok) return; 
+    
+    const newRegistry = await res.json();
+    
+    if (newRegistry.contact && !Array.isArray(newRegistry.contact)) {
+      const newContact = [];
+      if (newRegistry.contact.email) newContact.push({ label: '邮箱', value: newRegistry.contact.email });
+      if (newRegistry.contact.qq) newContact.push({ label: 'QQ', value: newRegistry.contact.qq });
+      newRegistry.contact = newContact;
+    }
+    if (!Array.isArray(newRegistry.contact)) newRegistry.contact = [];
+
+    const oldStr = JSON.stringify(REGISTRY);
+    const newStr = JSON.stringify(newRegistry);
+    
+    if (oldStr !== newStr) {
+      REGISTRY = newRegistry;
+      store.saveRegistryCache(REGISTRY);
+      renderRegistry();
+      updateNoticeBadge();
+      if (showPopup) showNewNoticesPopup();
+    }
+  } catch (e) {}
+}
+
+function showNewNoticesPopup() {
+  const readList = store.getReadNotices();
+  let notices = (REGISTRY.notice || []).map((n, i) => ({ ...n, originalIndex: i }));
+  let unreadNotices = notices.filter(n => !readList.includes(n.date + "_" + n.title));
+  if (unreadNotices.length === 0) return;
+
+  unreadNotices.sort((a, b) => {
+    const pinA = a.isPinned ? 1 : 0;
+    const pinB = b.isPinned ? 1 : 0;
+    if (pinA !== pinB) return pinB - pinA;
+    const dateComp = (b.date || "").localeCompare(a.date || "");
+    if (dateComp !== 0) return dateComp;
+    return b.originalIndex - a.originalIndex;
+  });
+
+  let html = `<h3>📢 新公告提醒</h3>`;
+  html += `<div style="max-height: 60vh; overflow-y: auto; padding-right: 4px; margin-bottom: 16px;">`;
+  
+  unreadNotices.forEach(n => {
+    const pinHtml = n.isPinned ? '<span style="background:var(--danger);color:#fff;font-size:10px;padding:2px 4px;border-radius:4px;margin-right:6px;">置顶</span>' : '';
+    html += `
+      <div class="notice-card expanded" style="margin-bottom:12px;">
+        <div class="notice-header">
+          <div class="left-part">${pinHtml}<span class="notice-title">${esc(n.title)}</span></div>
+          <div style="display:flex; align-items:center; gap:8px;"><span class="notice-date">${esc(n.date)}</span></div>
+        </div>
+        <div class="notice-content" style="display:block;">${linkify(n.content)}</div>
+      </div>
+    `;
+  });
+  
+  html += `</div>`;
+  html += `<div class="btn-row" style="margin-top: 0;"><button class="btn primary" id="btnAckNotices">我知道了</button></div>`;
+
+  showModal(html);
+  document.getElementById("btnAckNotices").onclick = () => {
+    let currentReadList = store.getReadNotices();
+    unreadNotices.forEach(n => {
+      const id = n.date + "_" + n.title;
+      if (!currentReadList.includes(id)) currentReadList.push(id);
+    });
+    store.saveReadNotices(currentReadList);
+    updateNoticeBadge();
+    closeModal();
+  };
 }
 
 function updateNoticeBadge() {
@@ -111,18 +244,14 @@ function updateNoticeBadge() {
   if (badge) { if (unreadCount > 0) { badge.textContent = unreadCount; badge.style.display = "inline-block"; } else { badge.style.display = "none"; } }
 }
 
-function applyTheme() { 
-  document.documentElement.setAttribute("data-theme", state.settings.theme === "mono" ? "mono" : "morandi"); 
-}
+function applyTheme() { document.documentElement.setAttribute("data-theme", state.settings.theme === "mono" ? "mono" : "morandi"); }
 
 function applyWallpaper() {
   const w = state.settings.wallpaper || { type: "none", value: "", opacity: 0.82, blur: 0 };
   const el = document.getElementById("wallpaper");
-  
   const blurVal = w.blur || 0;
   el.style.filter = blurVal > 0 ? `blur(${blurVal}px)` : "none";
-  const scale = 1 + (blurVal / 100); 
-  el.style.transform = blurVal > 0 ? `scale(${scale})` : "scale(1)";
+  el.style.transform = blurVal > 0 ? `scale(${1 + blurVal / 100})` : "scale(1)";
 
   let css = "transparent";
   if (w.type === "color" && w.value) css = w.value;
@@ -130,7 +259,6 @@ function applyWallpaper() {
   el.style.background = css;
   
   document.documentElement.style.setProperty("--card-opacity", String(w.opacity || 0.82));
-  
   const textMode = state.settings.textMode || "auto";
   let finalMode = textMode;
 
@@ -142,17 +270,13 @@ function applyWallpaper() {
       const b = parseInt(hex.substr(4, 2), 16);
       const yiq = ((r * 299) + (g * 587) + (b * 114)) / 1000;
       finalMode = yiq < 128 ? "light" : "dark";
-    } else {
-      finalMode = "dark";
-    }
+    } else { finalMode = "dark"; }
   }
   
   document.documentElement.setAttribute("data-text-mode", finalMode);
-  if (finalMode === "custom") {
-    document.documentElement.style.setProperty("--custom-text-color", state.settings.customTextColor || "#2d2b28");
-  }
+  if (finalMode === "custom") document.documentElement.style.setProperty("--custom-text-color", state.settings.customTextColor || "#2d2b28");
 
-  const name = state.settings.appName || "API小仓库";
+  const name = state.settings.appName || "藏山";
   document.getElementById("appName").textContent = name; document.title = name;
 }
 
@@ -318,12 +442,40 @@ document.getElementById("btnOpenBatch").onclick = () => {
     <div class="field"><label>签到状态</label>
       <select id="b-checkin"><option value="">-- 不修改 --</option><option value="yes">标记为：有签到</option><option value="no">标记为：无签到</option><option value="done">标记为：今日已签</option></select>
     </div>
+    <div class="btn-row" style="margin-top:10px;">
+      <button class="btn" id="b-fetch-balance" style="color:var(--accent); border-color:var(--accent);">💰 批量拉取余额</button>
+    </div>
     <div class="btn-row" style="margin-top:20px;">
       <button class="btn" id="b-copy">复制选中邀请链接</button>
       <button class="btn primary" id="b-apply">确认应用</button>
     </div>
   `);
   
+  document.getElementById("b-fetch-balance").onclick = async () => {
+    const selected = state.sites.filter(s => state.selectedMyIds.has(s.id));
+    if (selected.length === 0) return toast("请先勾选站点");
+    
+    const validSites = selected.filter(s => s.siteType !== "manual" && s.apiEndpoint && s.accessToken);
+    if (validSites.length === 0) return toast("选中的站点都没有配置拉取参数");
+    
+    const btn = document.getElementById("b-fetch-balance");
+    btn.disabled = true;
+    btn.textContent = `拉取中 (0/${validSites.length})...`;
+    closeModal();
+
+    let successCount = 0;
+    for (let i = 0; i < validSites.length; i++) {
+      toast(`正在拉取: ${validSites[i].name} (${i+1}/${validSites.length})`);
+      const success = await fetchBalance(validSites[i].id, true);
+      if (success) successCount++;
+      await new Promise(r => setTimeout(r, 1000));
+    }
+    
+    state.selectedMyIds.clear();
+    renderList();
+    toast(`批量拉取完成：成功 ${successCount} 个，失败 ${validSites.length - successCount} 个`);
+  };
+
   document.getElementById("b-copy").onclick = () => {
     let text = "";
     state.sites.forEach(s => {
@@ -361,13 +513,13 @@ async function fetchWithProxy(url, options = {}) {
   return fetch(url, options);
 }
 
-async function fetchBalance(id) {
-  const s = state.sites.find(x => x.id === id); if (!s) return;
+async function fetchBalance(id, isBatch = false) {
+  const s = state.sites.find(x => x.id === id); if (!s) return false;
   const type = s.siteType || "newapi";
-  if (type === "manual") return toast("该站点设置为手动模式，请直接编辑填写");
-  if (!s.apiEndpoint) return toast("请先在「编辑」中填写 API 端点");
-  if (!s.accessToken) return toast("请先在「编辑」中填写 访问令牌");
-  toast("正在拉取余额...");
+  if (type === "manual") return false;
+  if (!s.apiEndpoint) return false;
+  if (!s.accessToken) return false;
+  if (!isBatch) toast("正在拉取余额...");
   try {
     let url = s.apiEndpoint.replace(/\/+$/, ""); let headers = { "Authorization": "Bearer " + s.accessToken };
     if (type === "newapi") { url += "/api/user/self"; if (s.userId) headers["New-Api-User"] = s.userId; }
@@ -382,9 +534,9 @@ async function fetchBalance(id) {
     else if (type === "sub2api") { if (data?.data?.quota !== undefined) newBalance = String(data.data.quota); else if (data?.quota !== undefined) newBalance = String(data.quota); }
     else if (type === "deepseek") { if (data?.balance_infos?.length > 0) newBalance = data.balance_infos[0].total_balance; }
     else if (type === "siliconflow") { if (data?.data?.totalBalance !== undefined) newBalance = String(data.data.totalBalance); else if (data?.totalBalance !== undefined) newBalance = String(data.totalBalance); }
-    if (newBalance !== "") { s.balance = newBalance; store.saveSites(state.sites); renderList(); toast("余额已成功更新"); }
+    if (newBalance !== "") { s.balance = newBalance; store.saveSites(state.sites); renderList(); if(!isBatch) toast("余额已成功更新"); return true; }
     else throw new Error("未找到余额字段");
-  } catch (err) { console.error(err); toast("拉取失败！请先检查是否开启了网络代理，或检查你的 Worker 代理是否正常。"); }
+  } catch (err) { console.error(err); if(!isBatch) toast("拉取失败！请先检查是否开启了网络代理，或检查你的 Worker 代理是否正常。"); return false; }
 }
 
 function openSiteForm(id) {
@@ -515,7 +667,6 @@ document.getElementById("btnSelectAllReg").onclick = () => {
   renderRegistry();
 };
 
-// 修复：批量添加时的汇总弹窗交互
 document.getElementById("btnBatchAddReg").onclick = () => {
   if(state.selectedRegIds.size === 0) return toast("请先勾选要添加的站点");
   
@@ -542,30 +693,14 @@ document.getElementById("btnBatchAddReg").onclick = () => {
   if (missingTags.length > 0 || missingGroups.length > 0) {
     let html = `<h3>批量添加确认</h3>`;
     html += `<div style="font-size:14px; margin-bottom:12px;">即将添加 <b>${validToAddCount}</b> 个站点。</div>`;
+    if (missingGroups.length > 0) html += `<div style="font-size:13px; color:var(--danger); margin-bottom:8px;">检测到缺少分组：${missingGroups.map(g => `【${esc(g)}】`).join("、")}。点击下方按钮将自动按原名称新建。</div>`;
+    if (missingTags.length > 0) html += `<div style="font-size:13px; color:var(--text-2); margin-top:12px; background:rgba(138, 155, 168, 0.1); padding:10px; border-radius:6px;">检测到缺少标签：${missingTags.map(t => `【${esc(t)}】`).join("、")}</div>`;
     
-    if (missingGroups.length > 0) {
-      html += `<div style="font-size:13px; color:var(--danger); margin-bottom:8px;">检测到缺少分组：${missingGroups.map(g => `【${esc(g)}】`).join("、")}。点击下方按钮将自动按原名称新建。</div>`;
-    }
-    
-    if (missingTags.length > 0) {
-      html += `<div style="font-size:13px; color:var(--text-2); margin-top:12px; background:rgba(138, 155, 168, 0.1); padding:10px; border-radius:6px;">
-        检测到缺少标签：${missingTags.map(t => `【${esc(t)}】`).join("、")}
-      </div>`;
-    }
-    
-    html += `
-      <div class="btn-row" style="margin-top:20px;">
-        <button class="btn" id="btnBatchDropTags">剔除新标签并添加</button>
-        <button class="btn primary" id="btnBatchKeepTags">保留新标签并添加</button>
-      </div>
-    `;
+    html += `<div class="btn-row" style="margin-top:20px;"><button class="btn" id="btnBatchDropTags">剔除新标签并添加</button><button class="btn primary" id="btnBatchKeepTags">保留新标签并添加</button></div>`;
     showModal(html);
     
-    // 剔除标签并添加
     document.getElementById("btnBatchDropTags").onclick = () => {
-      // 自动添加新分组
       missingGroups.forEach(g => { if (!state.settings.groups.includes(g)) state.settings.groups.push(g); });
-      
       let count = 0;
       state.selectedRegIds.forEach(id => {
         const r = REGISTRY.sites.find(s => s.id === id);
@@ -573,62 +708,42 @@ document.getElementById("btnBatchAddReg").onclick = () => {
           let finalTags = (r.tags || []).filter(t => !missingTags.includes(t));
           let host = ""; try { host = new URL(r.invite).origin; } catch {}
           const obj = { id: uid(), name: r.name, invite: r.invite, shareLink: "", group: r.group, tags: finalTags, note: r.note || "", hasCheckin: ["有签到", "限制签到"].includes(r.group), todayCheckedIn: false, lastCheckinDate: "", balance: "", quotaPerUnit: "500000", currency: "CNY", apiEndpoint: host ? host : "", siteType: "newapi", modelRatio: "1", accessToken: "", userId: "", sourceId: r.id, createdAt: new Date().toISOString(), lastOpenedAt: "" };
-          state.sites.push(obj);
-          count++;
+          state.sites.push(obj); count++;
         }
       });
-      
-      store.saveSettings(state.settings);
-      store.saveSites(state.sites);
-      renderGroupFilter(); renderTagFilter();
-      renderList(); renderRegistry();
-      state.selectedRegIds.clear();
-      closeModal();
-      toast(`成功添加 ${count} 个站点（已剔除新标签）`);
+      store.saveSettings(state.settings); store.saveSites(state.sites);
+      renderGroupFilter(); renderTagFilter(); renderList(); renderRegistry();
+      state.selectedRegIds.clear(); closeModal(); toast(`成功添加 ${count} 个站点（已剔除新标签）`);
     };
     
-    // 保留标签并添加
     document.getElementById("btnBatchKeepTags").onclick = () => {
       missingGroups.forEach(g => { if (!state.settings.groups.includes(g)) state.settings.groups.push(g); });
       missingTags.forEach(t => { if (!state.settings.tags.includes(t)) state.settings.tags.push(t); });
-      
       let count = 0;
       state.selectedRegIds.forEach(id => {
         const r = REGISTRY.sites.find(s => s.id === id);
         if (r && !state.sites.some(x => x.sourceId === r.id)) {
           let host = ""; try { host = new URL(r.invite).origin; } catch {}
           const obj = { id: uid(), name: r.name, invite: r.invite, shareLink: "", group: r.group, tags: [...(r.tags || [])], note: r.note || "", hasCheckin: ["有签到", "限制签到"].includes(r.group), todayCheckedIn: false, lastCheckinDate: "", balance: "", quotaPerUnit: "500000", currency: "CNY", apiEndpoint: host ? host : "", siteType: "newapi", modelRatio: "1", accessToken: "", userId: "", sourceId: r.id, createdAt: new Date().toISOString(), lastOpenedAt: "" };
-          state.sites.push(obj);
-          count++;
+          state.sites.push(obj); count++;
         }
       });
-      
-      store.saveSettings(state.settings);
-      store.saveSites(state.sites);
-      renderGroupFilter(); renderTagFilter();
-      renderList(); renderRegistry();
-      state.selectedRegIds.clear();
-      closeModal();
-      toast(`成功添加 ${count} 个站点（已保留新标签）`);
+      store.saveSettings(state.settings); store.saveSites(state.sites);
+      renderGroupFilter(); renderTagFilter(); renderList(); renderRegistry();
+      state.selectedRegIds.clear(); closeModal(); toast(`成功添加 ${count} 个站点（已保留新标签）`);
     };
     return;
   }
 
-  // 无缺失，直接添加
   let count = 0;
   state.selectedRegIds.forEach(id => {
     const r = REGISTRY.sites.find(s => s.id === id);
-    if(r && !state.sites.some(x => x.sourceId === r.id)) { 
-      addFromRegistry(id); 
-      count++; 
-    }
+    if(r && !state.sites.some(x => x.sourceId === r.id)) { addFromRegistry(id); count++; }
   });
-  state.selectedRegIds.clear();
-  renderRegistry();
+  state.selectedRegIds.clear(); renderRegistry();
   toast(`成功添加 ${count} 个站点到我的站点`);
 };
 
-// 修复：单个添加时的交互，按钮文字明确化
 function addFromRegistry(rid) {
   const r = REGISTRY.sites.find(s => s.id === rid); if (!r) return;
   if (state.sites.some(x => x.sourceId === r.id)) { toast("已经添加过了"); return; }
@@ -639,103 +754,43 @@ function addFromRegistry(rid) {
   if (missingGroup || missingTags.length > 0) {
     let html = `<h3>添加提示</h3>`;
     html += `<div style="font-size:14px; color:var(--text); margin-bottom:12px;">即将添加站点：<b>${esc(r.name)}</b></div>`;
-    
-    if (missingGroup) {
-      html += `
-        <div class="field" style="margin-top:12px;">
-          <label>本地缺少分组【${esc(r.group)}】，请选择或输入新的分组名称：</label>
-          <input type="text" id="reg-new-group" value="${esc(r.group)}" list="regGroupList" style="width:100%; padding:10px; border:1.5px solid var(--border); border-radius:6px;">
-          <datalist id="regGroupList">${state.settings.groups.map(g => `<option value="${esc(g)}">`).join("")}</datalist>
-        </div>
-      `;
-    }
-    if (missingTags.length > 0) {
-      html += `
-        <div class="field" style="margin-top:12px; background:rgba(138, 155, 168, 0.1); padding:10px; border-radius:6px;">
-          <div style="font-size:13px; color:var(--text-2);">本地缺少标签：${missingTags.map(t => `【${esc(t)}】`).join("、")}</div>
-        </div>
-      `;
-    }
-    
-    html += `
-      <div class="btn-row" style="margin-top:20px;">
-        <button class="btn" id="btnRegDropTags">剔除新标签并添加</button>
-        <button class="btn primary" id="btnRegKeepTags">保留新标签并添加</button>
-      </div>
-    `;
+    if (missingGroup) html += `<div class="field" style="margin-top:12px;"><label>本地缺少分组【${esc(r.group)}】，请选择或输入新的分组名称：</label><input type="text" id="reg-new-group" value="${esc(r.group)}" list="regGroupList" style="width:100%; padding:10px; border:1.5px solid var(--border); border-radius:6px;"><datalist id="regGroupList">${state.settings.groups.map(g => `<option value="${esc(g)}">`).join("")}</datalist></div>`;
+    if (missingTags.length > 0) html += `<div class="field" style="margin-top:12px; background:rgba(138, 155, 168, 0.1); padding:10px; border-radius:6px;"><div style="font-size:13px; color:var(--text-2);">本地缺少标签：${missingTags.map(t => `【${esc(t)}】`).join("、")}</div></div>`;
+    html += `<div class="btn-row" style="margin-top:20px;"><button class="btn" id="btnRegDropTags">剔除新标签并添加</button><button class="btn primary" id="btnRegKeepTags">保留新标签并添加</button></div>`;
     showModal(html);
     
-    // 剔除标签并添加
     document.getElementById("btnRegDropTags").onclick = () => {
       let finalGroup = r.group;
       if (missingGroup) {
         const inputGroup = document.getElementById("reg-new-group").value.trim();
-        if (inputGroup) {
-          finalGroup = inputGroup;
-          if (!state.settings.groups.includes(finalGroup)) state.settings.groups.push(finalGroup);
-        } else {
-          finalGroup = "其他";
-        }
+        if (inputGroup) { finalGroup = inputGroup; if (!state.settings.groups.includes(finalGroup)) state.settings.groups.push(finalGroup); } else { finalGroup = "其他"; }
       }
-      
       let finalTags = (r.tags || []).filter(t => !missingTags.includes(t));
-      
       store.saveSettings(state.settings);
-      
       let host = ""; try { host = new URL(r.invite).origin; } catch {}
       const obj = { id: uid(), name: r.name, invite: r.invite, shareLink: "", group: finalGroup, tags: finalTags, note: r.note || "", hasCheckin: ["有签到", "限制签到"].includes(finalGroup), todayCheckedIn: false, lastCheckinDate: "", balance: "", quotaPerUnit: "500000", currency: "CNY", apiEndpoint: host ? host : "", siteType: "newapi", modelRatio: "1", accessToken: "", userId: "", sourceId: r.id, createdAt: new Date().toISOString(), lastOpenedAt: "" };
-      
-      state.sites.push(obj); 
-      store.saveSites(state.sites); 
-      renderGroupFilter(); renderTagFilter();
-      renderList(); 
-      renderRegistry();
-      closeModal();
-      toast("站点已添加（已剔除新标签）");
+      state.sites.push(obj); store.saveSites(state.sites); renderGroupFilter(); renderTagFilter(); renderList(); renderRegistry(); closeModal(); toast("站点已添加（已剔除新标签）");
     };
     
-    // 保留标签并添加
     document.getElementById("btnRegKeepTags").onclick = () => {
       let finalGroup = r.group;
       if (missingGroup) {
         const inputGroup = document.getElementById("reg-new-group").value.trim();
-        if (inputGroup) {
-          finalGroup = inputGroup;
-          if (!state.settings.groups.includes(finalGroup)) state.settings.groups.push(finalGroup);
-        } else {
-          finalGroup = "其他";
-        }
+        if (inputGroup) { finalGroup = inputGroup; if (!state.settings.groups.includes(finalGroup)) state.settings.groups.push(finalGroup); } else { finalGroup = "其他"; }
       }
-      
-      missingTags.forEach(t => {
-        if (!state.settings.tags.includes(t)) state.settings.tags.push(t);
-      });
+      missingTags.forEach(t => { if (!state.settings.tags.includes(t)) state.settings.tags.push(t); });
       let finalTags = [...(r.tags || [])];
-      
       store.saveSettings(state.settings);
-      
       let host = ""; try { host = new URL(r.invite).origin; } catch {}
       const obj = { id: uid(), name: r.name, invite: r.invite, shareLink: "", group: finalGroup, tags: finalTags, note: r.note || "", hasCheckin: ["有签到", "限制签到"].includes(finalGroup), todayCheckedIn: false, lastCheckinDate: "", balance: "", quotaPerUnit: "500000", currency: "CNY", apiEndpoint: host ? host : "", siteType: "newapi", modelRatio: "1", accessToken: "", userId: "", sourceId: r.id, createdAt: new Date().toISOString(), lastOpenedAt: "" };
-      
-      state.sites.push(obj); 
-      store.saveSites(state.sites); 
-      renderGroupFilter(); renderTagFilter();
-      renderList(); 
-      renderRegistry();
-      closeModal();
-      toast("站点已添加（已保留新标签）");
+      state.sites.push(obj); store.saveSites(state.sites); renderGroupFilter(); renderTagFilter(); renderList(); renderRegistry(); closeModal(); toast("站点已添加（已保留新标签）");
     };
     return;
   }
 
-  // 无缺失直接添加
   let host = ""; try { host = new URL(r.invite).origin; } catch {}
   const obj = { id: uid(), name: r.name, invite: r.invite, shareLink: "", group: r.group, tags: [...(r.tags || [])], note: r.note || "", hasCheckin: ["有签到", "限制签到"].includes(r.group), todayCheckedIn: false, lastCheckinDate: "", balance: "", quotaPerUnit: "500000", currency: "CNY", apiEndpoint: host ? host : "", siteType: "newapi", modelRatio: "1", accessToken: "", userId: "", sourceId: r.id, createdAt: new Date().toISOString(), lastOpenedAt: "" };
-  state.sites.push(obj); 
-  store.saveSites(state.sites); 
-  renderList(); 
-  renderRegistry();
-  toast("已添加");
+  state.sites.push(obj); store.saveSites(state.sites); renderList(); renderRegistry(); toast("已添加");
 }
 
 function getProvider(modelName) {
@@ -782,9 +837,7 @@ function getAppliedRatio(siteId, groupName, apiRatio) {
 
   if (custom !== undefined) {
     finalRatio = parseFloat(custom);
-    if (apiRatio !== undefined && apiRatio !== null && parseFloat(apiRatio) !== finalRatio) {
-      isWarning = true;
-    }
+    if (apiRatio !== undefined && apiRatio !== null && parseFloat(apiRatio) !== finalRatio) isWarning = true;
   } else {
     finalRatio = (apiRatio !== undefined && apiRatio !== null) ? parseFloat(apiRatio) : 1;
   }
@@ -798,27 +851,16 @@ window.openGroupRatioModal = (siteId, siteName, groupName, apiRatio) => {
   
   let warningHtml = "";
   if (custom !== undefined && apiRatio !== undefined && apiRatio !== null && parseFloat(apiRatio) !== parseFloat(custom)) {
-    warningHtml = `<div style="background:#fff3e0; color:#e65100; padding:8px; border-radius:4px; font-size:12px; margin-bottom:12px; line-height:1.5;">
-      ⚠️ 站点接口倍率已变更为 <b>${apiRatio}x</b>。<br>你当前手动锁定的是 <b>${custom}x</b>。
-    </div>`;
+    warningHtml = `<div style="background:#fff3e0; color:#e65100; padding:8px; border-radius:4px; font-size:12px; margin-bottom:12px; line-height:1.5;">⚠️ 站点接口倍率已变更为 <b>${apiRatio}x</b>。<br>你当前手动锁定的是 <b>${custom}x</b>。</div>`;
   }
 
   showModal(`
     <h3>设置分组倍率</h3>
-    <div style="font-size:13px; margin-bottom:12px; color:var(--text-2);">
-      站点：<b>${esc(siteName)}</b><br>
-      分组：<span class="group-tag" style="margin-left:0;">${esc(groupName)}</span>
-    </div>
+    <div style="font-size:13px; margin-bottom:12px; color:var(--text-2);">站点：<b>${esc(siteName)}</b><br>分组：<span class="group-tag" style="margin-left:0;">${esc(groupName)}</span></div>
     ${warningHtml}
-    <div class="field">
-      <label>计费倍率 (1 表示基础价，2 表示两倍)</label>
-      <input type="number" id="f-group-ratio" value="${current}" step="0.01" style="width:100%; padding:10px; border:1.5px solid var(--border); border-radius:var(--radius);">
-    </div>
+    <div class="field"><label>计费倍率 (1 表示基础价，2 表示两倍)</label><input type="number" id="f-group-ratio" value="${current}" step="0.01" style="width:100%; padding:10px; border:1.5px solid var(--border); border-radius:var(--radius);"></div>
     <div style="font-size:12px; color:#999; margin-bottom:16px;">修改后，该站点此分组下的所有模型将同步更新价格。</div>
-    <div class="btn-row">
-      <button class="btn" onclick="closeModal()">取消</button>
-      <button class="btn primary" id="btnSaveGroupRatio">应用倍率</button>
-    </div>
+    <div class="btn-row"><button class="btn" onclick="closeModal()">取消</button><button class="btn primary" id="btnSaveGroupRatio">应用倍率</button></div>
   `);
 
   document.getElementById("btnSaveGroupRatio").onclick = () => {
@@ -826,10 +868,17 @@ window.openGroupRatioModal = (siteId, siteName, groupName, apiRatio) => {
     if (isNaN(val) || val <= 0) { toast("请输入有效的正数"); return; }
     state.customGroupRatios[key] = val;
     store.saveCustomRatios(state.customGroupRatios);
-    closeModal();
-    renderModelList();
-    toast(`已将 ${groupName} 分组倍率设为 ${val}x`);
+    closeModal(); renderModelList(); toast(`已将 ${groupName} 分组倍率设为 ${val}x`);
   };
+};
+
+window.toggleModelStar = (modelId) => {
+  const idx = state.modelPrices.findIndex(x => x.id === modelId);
+  if (idx >= 0) {
+    state.modelPrices[idx].isStarred = !state.modelPrices[idx].isStarred;
+    store.savePrices(state.modelPrices);
+    renderModelList();
+  }
 };
 
 function renderModelList() {
@@ -837,28 +886,35 @@ function renderModelList() {
   renderProviderFilter(); renderPriceTypeFilter(); renderSiteFilter();
   
   let list = state.modelPrices.slice();
-  
   list = list.map(m => {
     const site = state.sites.find(s => s.id === m.siteId) || { modelRatio: 1 };
     const siteRate = site.modelRatio || 1;
     const ratioInfo = getAppliedRatio(m.siteId, m.groupName, m.apiGroupRatio);
-    
     let cnyInput = 0, cnyOutput = 0, cnyPrice = 0;
+    let isCustom = false;
+
+    if (m.customPrice !== undefined && m.customPrice !== null && m.customPrice !== "") {
+      cnyPrice = parseFloat(m.customPrice);
+      isCustom = true;
+      if (m.priceType === "按量") {
+        cnyInput = cnyPrice;
+        cnyOutput = 0; 
+      } else {
+        cnyInput = cnyPrice;
+        cnyOutput = 0;
+      }
+      return { ...m, displayGroupRatio: ratioInfo.ratio, isWarning: false, cnyInput, cnyOutput, cnyPrice, displayRawInput: 0, displayRawOutput: 0, isCustom };
+    }
     
     if (m.priceType === "按量") {
       const rawInWithGroup = m.rawInput * ratioInfo.ratio;
       const rawOutWithGroup = m.rawOutput * ratioInfo.ratio;
-      cnyInput = rawInWithGroup * siteRate;
-      cnyOutput = rawOutWithGroup * siteRate;
-      cnyPrice = cnyInput;
-      
-      return { ...m, displayGroupRatio: ratioInfo.ratio, isWarning: ratioInfo.isWarning, cnyInput, cnyOutput, cnyPrice, displayRawInput: rawInWithGroup, displayRawOutput: rawOutWithGroup };
+      cnyInput = rawInWithGroup * siteRate; cnyOutput = rawOutWithGroup * siteRate; cnyPrice = cnyInput;
+      return { ...m, displayGroupRatio: ratioInfo.ratio, isWarning: ratioInfo.isWarning, cnyInput, cnyOutput, cnyPrice, displayRawInput: rawInWithGroup, displayRawOutput: rawOutWithGroup, isCustom };
     } else {
       const rawPriceWithGroup = m.rawInput * ratioInfo.ratio;
-      cnyInput = rawPriceWithGroup * siteRate;
-      cnyPrice = cnyInput;
-      
-      return { ...m, displayGroupRatio: ratioInfo.ratio, isWarning: ratioInfo.isWarning, cnyInput, cnyOutput: 0, cnyPrice, displayRawInput: rawPriceWithGroup, displayRawOutput: 0 };
+      cnyInput = rawPriceWithGroup * siteRate; cnyPrice = cnyInput;
+      return { ...m, displayGroupRatio: ratioInfo.ratio, isWarning: ratioInfo.isWarning, cnyInput, cnyOutput: 0, cnyPrice, displayRawInput: rawPriceWithGroup, displayRawOutput: 0, isCustom };
     }
   });
 
@@ -866,9 +922,13 @@ function renderModelList() {
   if (state.providerFilter.length) list = list.filter(m => state.providerFilter.includes(getProvider(m.modelName)));
   if (state.siteFilter.length) list = list.filter(m => state.siteFilter.includes(m.siteName));
   if (state.priceTypeFilter.length) list = list.filter(m => state.priceTypeFilter.includes(m.priceType));
+  if (state.onlyStarred) list = list.filter(m => m.isStarred);
   
-  list.sort((a, b) => (a.cnyPrice || 0) - (b.cnyPrice || 0));
-  
+  list.sort((a, b) => {
+    if (a.isStarred !== b.isStarred) return b.isStarred ? 1 : -1;
+    return (a.cnyPrice || 0) - (b.cnyPrice || 0);
+  });
+
   if (!list.length) { wrap.innerHTML = `<div class="empty">暂无数据<br>点击右上角「更新价格」拉取，或更改筛选条件。</div>`; return; }
   
   const renderLimit = 200;
@@ -877,10 +937,18 @@ function renderModelList() {
   wrap.innerHTML = renderList.map(m => {
     const warnClass = m.isWarning ? "warning" : "";
     const tagTitle = m.isWarning ? "接口倍率与手动设定冲突，点击查看" : "点击修改分组倍率";
+    const customTag = m.isCustom ? `<span style="background:var(--accent);color:#fff;font-size:10px;padding:2px 4px;border-radius:4px;margin-left:4px;">手动价</span>` : '';
     
-    let html = `<div class="model-card" onclick="openModelDrawer('${m.siteId}')">
+    let starHtml = m.isStarred ? '<span style="color:#000; font-size:16px; margin-right:2px;">★</span>' : '';
+    let btnHtml = m.isStarred 
+      ? `<button onclick="event.stopPropagation(); toggleModelStar('${m.id}')" style="margin-left:6px; font-size:10px; padding:1px 6px; border-radius:4px; border:1px solid #ccc; background:#f0f0f0; color:#999; cursor:pointer;">已关注</button>`
+      : `<button onclick="event.stopPropagation(); toggleModelStar('${m.id}')" style="margin-left:6px; font-size:10px; padding:1px 6px; border-radius:4px; border:1px solid var(--border); background:transparent; color:var(--text-2); cursor:pointer;">关注</button>`;
+
+    let html = `<div class="model-card" onclick="openModelDrawer('${m.siteId}', '${m.id}')">
       <div class="model-info">
-        <div class="model-name">${esc(m.modelName)}</div>
+        <div class="model-name" style="display:flex; align-items:center; flex-wrap:wrap;">
+          ${starHtml}<span>${esc(m.modelName)}</span>${customTag}${btnHtml}
+        </div>
         <div class="model-meta">
           ${esc(m.siteName)} | ${m.priceType}
           <span class="group-tag ${warnClass}" onclick="event.stopPropagation(); openGroupRatioModal('${m.siteId}', '${esc(m.siteName)}', '${esc(m.groupName||'默认')}', ${m.apiGroupRatio !== undefined ? m.apiGroupRatio : 'null'})" title="${tagTitle}">
@@ -890,9 +958,13 @@ function renderModelList() {
       </div>
       <div class="model-price" style="text-align:right;">`;
     if (m.priceType === "按量") {
-      html += `输入: ￥${(m.cnyInput || 0).toFixed(4)} / 1M<br>输出: ￥${(m.cnyOutput || 0).toFixed(4)} / 1M<br><span style="font-size:11px;color:#999;font-weight:normal;">(额度: ${m.displayRawInput.toFixed(2)} / ${m.displayRawOutput.toFixed(2)})</span>`;
+      if (m.isCustom) {
+        html += `手动价: ￥${(m.cnyInput || 0).toFixed(4)}<br><span style="font-size:11px;color:#999;font-weight:normal;">(覆盖接口数据)</span>`;
+      } else {
+        html += `输入: ￥${(m.cnyInput || 0).toFixed(4)} / 1M<br>输出: ￥${(m.cnyOutput || 0).toFixed(4)} / 1M<br><span style="font-size:11px;color:#999;font-weight:normal;">(额度: ${m.displayRawInput.toFixed(2)} / ${m.displayRawOutput.toFixed(2)})</span>`;
+      }
     } else {
-      html += `￥${(m.cnyInput || 0).toFixed(4)} / 次<br><span style="font-size:11px;color:#999;font-weight:normal;">(额度: ${m.displayRawInput})</span>`;
+      html += `￥${(m.cnyInput || 0).toFixed(4)} / 次<br><span style="font-size:11px;color:#999;font-weight:normal;">${m.isCustom ? '(手动设定)' : `(额度: ${m.displayRawInput})`}</span>`;
     }
     html += `</div></div>`;
     return html;
@@ -903,9 +975,36 @@ function renderModelList() {
   }
 }
 
-window.openModelDrawer = (siteId) => {
+window.openModelDrawer = (siteId, modelId) => {
   const s = state.sites.find(x => x.id === siteId); if (!s) return;
   const tags = (s.tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join("");
+  
+  let customPriceHtml = "";
+  let deleteModelBtn = "";
+  let deleteSiteModelsBtn = "";
+
+  if (modelId) {
+    const m = state.modelPrices.find(x => x.id === modelId);
+    if (m) {
+      const currentPrice = (m.customPrice !== undefined && m.customPrice !== null) ? m.customPrice : "";
+      customPriceHtml = `
+        <div class="field" style="margin-top:16px; border-top:1px dashed #eee; padding-top:16px;">
+          <label style="color:var(--accent); font-weight:600;">手动修改此模型价格（留空恢复默认）</label>
+          <input type="number" id="m-custom-price" value="${currentPrice}" placeholder="输入人民币价格，如 0.05" style="width:100%; padding:10px; border:1.5px solid var(--border); border-radius:var(--radius);">
+        </div>
+        <div class="btn-row" style="margin-top:8px;">
+          <button class="btn danger" onclick="deleteModel('${modelId}')">🗑️ 删除此模型</button>
+          <button class="btn primary" id="btnSaveCustomPrice" data-modelid="${modelId}">保存改价</button>
+        </div>
+      `;
+    }
+    deleteSiteModelsBtn = `
+      <div style="margin-top:20px; padding-top:16px; border-top:1px dashed #eee;">
+        <button class="btn danger" style="width:100%;" onclick="deleteAllSiteModels('${siteId}')">🗑️ 清空该站点所有模型</button>
+      </div>
+    `;
+  }
+
   showModal(`
     <h3>来源站点</h3>
     <div class="card" style="margin-bottom:16px;">
@@ -917,8 +1016,46 @@ window.openModelDrawer = (siteId) => {
         <button class="btn" onclick="copyText('${esc(s.invite)}')">复制链接</button>
       </div>
     </div>
-    <div class="btn-row"><button class="btn" onclick="closeModal()">关闭</button></div>
+    ${customPriceHtml}
+    ${deleteSiteModelsBtn}
+    <div class="btn-row" style="margin-top:20px;"><button class="btn" onclick="closeModal()">关闭</button></div>
   `);
+
+  if (modelId) {
+    const btnSave = document.getElementById("btnSaveCustomPrice");
+    if (btnSave) {
+      btnSave.onclick = () => {
+        const val = document.getElementById("m-custom-price").value.trim();
+        const idx = state.modelPrices.findIndex(x => x.id === modelId);
+        if (idx >= 0) {
+          if (val === "") delete state.modelPrices[idx].customPrice;
+          else state.modelPrices[idx].customPrice = val;
+          store.savePrices(state.modelPrices);
+          closeModal();
+          renderModelList();
+          toast("价格已更新");
+        }
+      };
+    }
+  }
+};
+
+window.deleteModel = (modelId) => {
+  if (!confirm("确定删除此模型？")) return;
+  state.modelPrices = state.modelPrices.filter(x => x.id !== modelId);
+  store.savePrices(state.modelPrices);
+  closeModal();
+  renderModelList();
+  toast("模型已删除");
+};
+
+window.deleteAllSiteModels = (siteId) => {
+  if (!confirm("⚠️ 确定要清空此站点的所有模型价格吗？")) return;
+  state.modelPrices = state.modelPrices.filter(x => x.siteId !== siteId);
+  store.savePrices(state.modelPrices);
+  closeModal();
+  renderModelList();
+  toast("该站点模型已全部清空");
 };
 
 window.updateFetchDrawerUI = () => {
@@ -931,24 +1068,13 @@ window.updateFetchDrawerUI = () => {
     const isActive = state.fetchDrawerGroup === g;
     const groupSites = g === "全部" ? state.sites : state.sites.filter(s => s.group === g);
     const isAllSelected = groupSites.length > 0 && groupSites.every(s => state.fetchDrawerSelectedIds.has(s.id));
-    
-    return `<span class="chip ${isActive ? 'active' : ''}" data-group="${esc(g)}" style="position:relative;">
-      ${esc(g)}
-      ${isAllSelected && groupSites.length > 0 ? '<span style="position:absolute; top:-4px; right:-4px; width:8px; height:8px; background:#4caf50; border-radius:50%;"></span>' : ''}
-    </span>`;
+    return `<span class="chip ${isActive ? 'active' : ''}" data-group="${esc(g)}" style="position:relative;">${esc(g)}${isAllSelected && groupSites.length > 0 ? '<span style="position:absolute; top:-4px; right:-4px; width:8px; height:8px; background:#4caf50; border-radius:50%;"></span>' : ''}</span>`;
   }).join("");
 
-  groupsWrap.querySelectorAll(".chip").forEach(c => {
-    c.onclick = () => {
-      state.fetchDrawerGroup = c.dataset.group;
-      updateFetchDrawerUI();
-    };
-  });
+  groupsWrap.querySelectorAll(".chip").forEach(c => { c.onclick = () => { state.fetchDrawerGroup = c.dataset.group; updateFetchDrawerUI(); }; });
 
   let displaySites = state.sites;
-  if (state.fetchDrawerGroup !== "全部") {
-    displaySites = state.sites.filter(s => s.group === state.fetchDrawerGroup);
-  }
+  if (state.fetchDrawerGroup !== "全部") displaySites = state.sites.filter(s => s.group === state.fetchDrawerGroup);
 
   if (!displaySites.length) {
     wrap.innerHTML = `<div style="text-align:center; color:#999; padding:20px; font-size:13px;">该分组下暂无站点</div>`;
@@ -959,7 +1085,6 @@ window.updateFetchDrawerUI = () => {
         <span style="font-size:14px; flex:1;">${esc(s.name)} <span style="color:var(--text-2); font-size:12px;">(${esc(s.group||'未分组')})</span></span>
       </label>
     `).join("");
-
     wrap.querySelectorAll(".f-check").forEach(cb => {
       cb.onchange = (e) => {
         if (e.target.checked) state.fetchDrawerSelectedIds.add(e.target.value);
@@ -992,29 +1117,20 @@ window.openFetchPricesDrawer = () => {
       <button class="btn" style="flex:1; padding:6px; font-size:13px;" id="btnFetchDeselectAll">取消当前列表</button>
     </div>
     <div style="max-height:35vh; overflow-y:auto; margin-bottom:12px; background:var(--card-bg); border:1.5px solid var(--border); border-radius:var(--radius); padding:0 12px;" id="fetchSiteList"></div>
-    <div style="font-size:12px; color:var(--danger); background:#fdf5f5; padding:8px; border-radius:4px; margin-bottom:12px; line-height:1.5;">
-      💡 提示：部分站点可能因接口限制或网络问题导致拉取失败。更新失败将保留原有数据；更新成功但返回空列表，则会清空该站旧数据。
-    </div>
-    <div class="btn-row" style="margin-top:0;">
-      <button class="btn" onclick="closeModal()">取消</button>
-      <button class="btn primary" id="btnExecuteFetch" onclick="executeFetchPrices()">开始更新</button>
-    </div>
+    <div style="font-size:12px; color:var(--danger); background:#fdf5f5; padding:8px; border-radius:4px; margin-bottom:12px; line-height:1.5;">💡 提示：部分站点可能因接口限制或网络问题导致拉取失败。更新失败将保留原有数据；更新成功但返回空列表，则会清空该站旧数据。</div>
+    <div class="btn-row" style="margin-top:0;"><button class="btn" onclick="closeModal()">取消</button><button class="btn primary" id="btnExecuteFetch" onclick="executeFetchPrices()">开始更新</button></div>
   `);
 
   document.getElementById("btnFetchSelectAll").onclick = () => {
     let displaySites = state.sites;
-    if (state.fetchDrawerGroup !== "全部") {
-      displaySites = state.sites.filter(s => s.group === state.fetchDrawerGroup);
-    }
+    if (state.fetchDrawerGroup !== "全部") displaySites = state.sites.filter(s => s.group === state.fetchDrawerGroup);
     displaySites.forEach(s => state.fetchDrawerSelectedIds.add(s.id));
     updateFetchDrawerUI();
   };
   
   document.getElementById("btnFetchDeselectAll").onclick = () => {
     let displaySites = state.sites;
-    if (state.fetchDrawerGroup !== "全部") {
-      displaySites = state.sites.filter(s => s.group === state.fetchDrawerGroup);
-    }
+    if (state.fetchDrawerGroup !== "全部") displaySites = state.sites.filter(s => s.group === state.fetchDrawerGroup);
     displaySites.forEach(s => state.fetchDrawerSelectedIds.delete(s.id));
     updateFetchDrawerUI();
   };
@@ -1025,32 +1141,20 @@ window.openFetchPricesDrawer = () => {
 window.executeFetchPrices = async () => {
   const selectedIds = [...state.fetchDrawerSelectedIds];
   if (!selectedIds.length) return toast("请至少选择一个站点");
-  
   closeModal();
   const sitesToFetch = state.sites.filter(s => selectedIds.includes(s.id));
-  
   const btn = document.getElementById("btnFetchPrices"); 
   btn.textContent = "拉取中…"; btn.disabled = true;
-  
-  let newPrices = []; 
-  let successIds = [];
-  let failCount = 0;
+  let newPrices = []; let successIds = []; let failCount = 0;
 
   for (const s of sitesToFetch) {
-    if (!s.apiEndpoint || ["manual", "deepseek", "siliconflow"].includes(s.siteType)) {
-      failCount++;
-      continue;
-    }
-    
+    if (!s.apiEndpoint || ["manual", "deepseek", "siliconflow"].includes(s.siteType)) { failCount++; continue; }
     try {
       const url = s.apiEndpoint.replace(/\/+$/, "") + "/api/pricing";
-      const controller = new AbortController(); 
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
-      
+      const controller = new AbortController(); const timeoutId = setTimeout(() => controller.abort(), 8000);
       const headers = {};
       if (s.accessToken) headers["Authorization"] = "Bearer " + s.accessToken;
       if (s.userId) headers["New-Api-User"] = s.userId;
-      
       const res = await fetchWithProxy(url, { signal: controller.signal, headers }); 
       clearTimeout(timeoutId);
       
@@ -1061,64 +1165,47 @@ window.executeFetchPrices = async () => {
           items.forEach(item => {
             const modelName = item.model_name || item.model || item.id; 
             if(!modelName) return;
-            
             const mRatio = parseFloat(item.model_ratio || item.ratio) || 0;
             const cRatio = parseFloat(item.completion_ratio) || mRatio;
             const mPrice = parseFloat(item.model_price || item.price);
-            
             let groups = ["默认"];
-            if (item.enable_groups && Array.isArray(item.enable_groups) && item.enable_groups.length > 0) {
-              groups = item.enable_groups;
-            }
+            if (item.enable_groups && Array.isArray(item.enable_groups) && item.enable_groups.length > 0) groups = item.enable_groups;
             const groupRatios = item.group_ratio || {}; 
 
             groups.forEach(gName => {
               const apiGroupRatio = groupRatios[gName] !== undefined ? parseFloat(groupRatios[gName]) : null;
               const baseId = s.id + "_" + gName; 
-
               if (mRatio > 0) {
-                const rawIn = mRatio * 2; 
-                const rawOut = rawIn * cRatio; 
-                newPrices.push({ 
-                  id: baseId + "_" + modelName + "_vol", 
-                  siteId: s.id, siteName: s.name, modelName, groupName: gName, apiGroupRatio: apiGroupRatio,
-                  priceType: "按量", rawInput: rawIn, rawOutput: rawOut
-                });
+                const rawIn = mRatio * 2; const rawOut = rawIn * cRatio; 
+                newPrices.push({ id: baseId + "_" + modelName + "_vol", siteId: s.id, siteName: s.name, modelName, groupName: gName, apiGroupRatio: apiGroupRatio, priceType: "按量", rawInput: rawIn, rawOutput: rawOut });
               } else if (!isNaN(mPrice) && mPrice > 0) {
-                newPrices.push({ 
-                  id: baseId + "_" + modelName + "_per", 
-                  siteId: s.id, siteName: s.name, modelName, groupName: gName, apiGroupRatio: apiGroupRatio,
-                  priceType: "按次", rawInput: mPrice, rawOutput: 0
-                });
+                newPrices.push({ id: baseId + "_" + modelName + "_per", siteId: s.id, siteName: s.name, modelName, groupName: gName, apiGroupRatio: apiGroupRatio, priceType: "按次", rawInput: mPrice, rawOutput: 0 });
               }
             });
           });
           successIds.push(s.id);
-        } else {
-          failCount++;
-        }
-      } else {
-        failCount++;
-      }
-    } catch (e) { 
-      console.warn(`拉取 ${s.name} 失败:`, e); 
-      failCount++;
-    }
+        } else { failCount++; }
+      } else { failCount++; }
+    } catch (e) { failCount++; }
   }
 
+  const newPricesWithCustom = newPrices.map(np => {
+    const old = state.modelPrices.find(op => op.id === np.id);
+    if (old) {
+      if (old.customPrice !== undefined) np.customPrice = old.customPrice;
+      if (old.isStarred) np.isStarred = true;
+    }
+    return np;
+  });
+
   const remainPrices = state.modelPrices.filter(p => !successIds.includes(p.siteId));
-  state.modelPrices = [...remainPrices, ...newPrices];
+  state.modelPrices = [...remainPrices, ...newPricesWithCustom];
   
-  store.savePrices(state.modelPrices); 
-  renderModelList();
-  
+  store.savePrices(state.modelPrices); renderModelList();
   btn.textContent = "↻ 更新价格"; btn.disabled = false;
   
-  if (failCount > 0) {
-    toast(`更新完成！成功 ${successIds.length} 个，失败/跳过 ${failCount} 个`);
-  } else {
-    toast(`成功更新 ${successIds.length} 个站点价格`);
-  }
+  if (failCount > 0) toast(`更新完成！成功 ${successIds.length} 个，失败/跳过 ${failCount} 个`);
+  else toast(`成功更新 ${successIds.length} 个站点价格`);
 };
 
 document.getElementById("btnFetchPrices").onclick = () => {
@@ -1129,292 +1216,187 @@ document.getElementById("btnFetchPrices").onclick = () => {
 document.getElementById("modelSearchInput").oninput = e => { state.modelSearch = e.target.value; renderModelList(); };
 
 function openSettings() {
-  if (!currentSettingsTemp) {
-    currentSettingsTemp = JSON.parse(JSON.stringify(state.settings)); 
-  }
+  if (!currentSettingsTemp) currentSettingsTemp = JSON.parse(JSON.stringify(state.settings)); 
   const temp = currentSettingsTemp;
-  
-  const w = temp.wallpaper || { type: "none", value: "", opacity: 0.82, blur: 0 }; 
+  const w = temp.wallpaper || { type: "none", value: "", opacity: 0.82, blur: 0 };
   const presetColors = ["#e8e4dd","#d4d9d6","#cfd6dc","#e3d8d2","#dcd8d0","#d9d5d0"];
-  const textColors = [
-    { name: '自动', val: 'auto' },
-    { name: '深色', val: 'dark' },
-    { name: '浅色', val: 'light' }
-  ];
-  const appVersion = "v1.2.2"; 
-  const cacheVersion = "v1.2.2"; 
+  const textColors = [{ name: '自动', val: 'auto' }, { name: '深色', val: 'dark' }, { name: '浅色', val: 'light' }];
   
-  const textColorHtml = textColors.map(c => `
-    <div class="text-color-opt ${temp.textMode === c.val ? 'active' : ''}" data-textmode="${c.val}">${c.name}</div>
-  `).join("");
+  const textColorHtml = textColors.map(c => `<div class="text-color-opt ${temp.textMode === c.val ? 'active' : ''}" data-textmode="${c.val}">${c.name}</div>`).join("");
 
-  showModal(`
-    <h3>设置</h3>
+  const mask = document.getElementById("modalMask");
+  mask.classList.add("show");
+  mask.style.background = "var(--bg)";
+  mask.style.alignItems = "flex-start";
+  const box = document.getElementById("modalBox");
+  box.style.borderRadius = "0";
+  box.style.maxHeight = "100vh";
+  box.style.height = "100vh";
+  box.style.padding = "16px 16px 0 16px";
+
+  box.innerHTML = `
+    <h3 style="margin-bottom:20px;">设置</h3>
     <div class="settings-section"><h4>主题</h4><div class="theme-row"><button class="theme-btn ${temp.theme !== "mono" ? "active" : ""}" data-theme-btn="morandi">莫兰迪</button><button class="theme-btn ${temp.theme === "mono" ? "active" : ""}" data-theme-btn="mono">极简黑白</button></div></div>
-    
     <div class="settings-section">
       <h4>文字颜色</h4>
-      <div class="text-color-row" id="textColorPicker">
-        ${textColorHtml}
-      </div>
-      <div class="field" id="customTextColorField" style="display:${temp.textMode === 'custom' ? 'block' : 'none'}; margin-top:8px;">
-        <label>自定义文字颜色</label>
-        <input type="color" id="s-custom-text-color" value="${temp.customTextColor || '#2d2b28'}" style="height:40px; padding:0; border:none; background:none;">
-      </div>
+      <div class="text-color-row" id="textColorPicker">${textColorHtml}</div>
+      <div class="field" id="customTextColorField" style="display:${temp.textMode === 'custom' ? 'block' : 'none'}; margin-top:8px;"><label>自定义文字颜色</label><input type="color" id="s-custom-text-color" value="${temp.customTextColor || '#2d2b28'}" style="height:40px; padding:0; border:none; background:none;"></div>
     </div>
-
-    <div class="settings-section"><h4>应用名称</h4><input id="s-appName" value="${esc(temp.appName)}" style="width:100%;padding:8px 10px;border:1.5px solid var(--border);border-radius:var(--radius);background:var(--card-bg) !important;color:var(--text) !important;-webkit-appearance:none;"></div>
-    
+    <div class="settings-section"><h4>应用名称</h4><input id="s-appName" value="${esc(temp.appName)}" style="width:100%;padding:8px 10px;border:1.5px solid var(--border);border-radius:var(--radius);background:var(--card-bg) !important;color:var(--text) !important;"></div>
     <div class="settings-section">
-      <h4>网络代理（解决跨域拉取余额）</h4>
+      <h4>网络代理</h4>
       <div class="field">
         <div class="input-with-action">
           <input id="s-proxyUrl" type="password" value="${esc(temp.proxyUrl || '')}" placeholder="填入你的 Cloudflare Worker 地址">
           <button class="action-btn" onclick="const i=document.getElementById('s-proxyUrl'); i.type = i.type==='password' ? 'text' : 'password'; this.textContent = i.type==='password' ? '👁️' : '🔒';">👁️</button>
-          <button class="action-btn" onclick="copyText(document.getElementById('s-proxyUrl').value)">📋</button>
         </div>
         <div class="hint">不填将无法自动拉取。<a href="javascript:void(0)" id="btnShowTutorial" style="color:var(--accent)">点此查看免费配置教程</a></div>
       </div>
     </div>
-    
     <div class="settings-section">
       <h4>分组与标签管理</h4>
-      <div class="btn-row" style="margin-top:0;">
-        <button class="btn" id="s-manage-groups">管理分组</button>
-        <button class="btn" id="s-manage-tags">管理标签</button>
-      </div>
+      <div class="btn-row" style="margin-top:0;"><button class="btn" id="s-manage-groups">管理分组</button><button class="btn" id="s-manage-tags">管理标签</button></div>
     </div>
-
     <div class="settings-section">
       <h4>壁纸</h4>
       <div class="field"><label>类型</label><select id="s-wallType"><option value="none" ${w.type === "none" ? "selected" : ""}>无</option><option value="color" ${w.type === "color" ? "selected" : ""}>纯色</option><option value="image" ${w.type === "image" ? "selected" : ""}>图片 URL / 本地上传</option></select></div>
-      <div class="field" id="colorField" style="display:${w.type === "color" ? "block" : "none"}"><label>选颜色（点预设或自选）</label><div class="color-row"><input type="color" id="s-wallColor" value="${/^#[0-9a-fA-F]{6}$/.test(w.value || "") ? w.value : "#e8e4dd"}"><div class="preset-colors" id="presetColors">${presetColors.map(c => `<div class="preset-color" data-color="${c}" style="background:${c}" title="${c}"></div>`).join("")}</div></div></div>
-      <div class="field" id="valueField" style="display:${w.type === "image" ? "block" : "none"}"><label>图片链接（或者是点下方按钮上传）</label><input id="s-wallValue" value="${esc(w.value && !w.value.startsWith('data:') ? w.value : '')}" placeholder="https://..."><div style="margin-top:8px"><input type="file" id="s-wallFile" accept="image/*" style="display:none"><button class="btn" style="width:100%;padding:8px;font-size:13px" onclick="document.getElementById('s-wallFile').click()">从相册选择图片上传</button></div></div>
-      
+      <div class="field" id="colorField" style="display:${w.type === "color" ? "block" : "none"}"><label>选颜色</label><div class="color-row"><input type="color" id="s-wallColor" value="${/^#[0-9a-fA-F]{6}$/.test(w.value || "") ? w.value : "#e8e4dd"}"><div class="preset-colors" id="presetColors">${presetColors.map(c => `<div class="preset-color" data-color="${c}" style="background:${c}"></div>`).join("")}</div></div></div>
+      <div class="field" id="valueField" style="display:${w.type === "image" ? "block" : "none"}"><label>图片链接</label><input id="s-wallValue" value="${esc(w.value && !w.value.startsWith('data:') ? w.value : '')}" placeholder="https://..."><div style="margin-top:8px"><input type="file" id="s-wallFile" accept="image/*" style="display:none"><button class="btn" style="width:100%;padding:8px;font-size:13px" onclick="document.getElementById('s-wallFile').click()">从相册选择图片</button></div></div>
       <div class="field"><label>背景模糊度：<span id="blurVal">${w.blur || 0}px</span></label><input type="range" id="s-blur" min="0" max="20" value="${w.blur || 0}" style="width:100%"></div>
-      
       <div class="wall-preview" id="wallPreview"></div>
       <div class="field"><label>卡片不透明度：<span id="opVal">${Math.round((w.opacity || 0.82) * 100)}%</span></label><input type="range" id="s-opacity" min="40" max="100" value="${Math.round((w.opacity || 0.82) * 100)}" style="width:100%"></div>
     </div>
     <div class="settings-section">
       <h4>数据</h4>
       <div class="btn-row" style="margin-top:0"><button class="btn" id="s-export">导出存档</button><button class="btn" id="s-import">导入存档</button></div>
-      <label class="check-row"><input type="checkbox" id="s-exportTokens"> 导出时包含访问令牌（分享存档前请取消勾选）</label>
+      <label class="check-row"><input type="checkbox" id="s-exportTokens"> 导出时包含访问令牌</label>
       <input type="file" id="s-file" accept="application/json" style="display:none">
     </div>
     
-    <div style="text-align:center; font-size:11px; color:var(--text-2); margin-top:20px; opacity:0.7; line-height:1.8;">
-      API小仓库 ${appVersion} (缓存:${cacheVersion})<br>
-      设计者：<span onclick="showContactModal()" style="color:var(--accent); cursor:pointer; text-decoration:underline;">漆岐</span>
+    <div class="settings-section" style="text-align:center; margin-top: 30px;">
+      <div style="font-size:11px; color:var(--text-2); margin-top:12px; opacity:0.7;">
+        <span id="hiddenVersionTrigger">藏山 ${APP_VERSION}</span><br>
+        设计者：<span onclick="showContactModal()" style="color:var(--accent); cursor:pointer;">漆岐</span>
+      </div>
     </div>
     
-    <div class="btn-row" style="margin-top: 10px; margin-bottom: 0;">
+    <div class="btn-row" style="margin-top: 20px; flex-direction: column;">
+      <button class="btn" id="s-check-update" style="width:100%; border-color:var(--accent); color:var(--accent); margin-bottom: 8px;">检查更新</button>
       <button class="btn danger" id="s-clear-data" style="width:100%;">清空所有数据</button>
     </div>
-
-    <div class="btn-row" style="position:sticky; bottom:0; background:var(--card-bg); padding:12px 0; z-index:10; margin-top:16px; border-top:1px solid var(--border);">
-      <button class="btn" id="s-close">关闭</button>
-      <button class="btn primary" id="s-save">保存设置</button>
-    </div>
-  `);
+    
+    <div class="btn-row" style="position:sticky; bottom:0; background:var(--bg); padding:12px 16px calc(12px + env(safe-area-inset-bottom)); z-index:10; margin:16px -16px 0 -16px; border-top:1px solid var(--border);"><button class="btn" id="s-close">关闭</button><button class="btn primary" id="s-save">保存设置</button></div>
+  `;
   
+  document.getElementById("s-check-update").onclick = () => checkAppUpdate(true);
   document.getElementById("s-manage-groups").onclick = () => openManageSettings('group', temp);
   document.getElementById("s-manage-tags").onclick = () => openManageSettings('tag', temp);
-
   document.getElementById("btnShowTutorial").onclick = showTutorial;
+  
   document.querySelectorAll("[data-theme-btn]").forEach(b => { 
     b.onclick = () => { 
       temp.theme = b.dataset.themeBtn; 
-      document.querySelectorAll("[data-theme-btn]").forEach(el => el.classList.remove("active"));
-      b.classList.add("active");
+      document.querySelectorAll("[data-theme-btn]").forEach(el => el.classList.remove("active")); b.classList.add("active");
       document.documentElement.setAttribute("data-theme", temp.theme === "mono" ? "mono" : "morandi");
     }; 
   });
 
   document.querySelectorAll(".text-color-opt").forEach(el => {
     el.onclick = () => {
-      document.querySelectorAll(".text-color-opt").forEach(opt => opt.classList.remove("active"));
-      el.classList.add("active");
+      document.querySelectorAll(".text-color-opt").forEach(opt => opt.classList.remove("active")); el.classList.add("active");
       temp.textMode = el.dataset.textmode;
       document.getElementById("customTextColorField").style.display = temp.textMode === 'custom' ? 'block' : 'none';
       applyTempTextColor(temp);
     };
   });
-  document.getElementById("s-custom-text-color").oninput = e => {
-    temp.customTextColor = e.target.value;
-    applyTempTextColor(temp);
-  };
+  document.getElementById("s-custom-text-color").oninput = e => { temp.customTextColor = e.target.value; applyTempTextColor(temp); };
   
   function applyTempTextColor(t) {
     let mode = t.textMode;
     if (mode === 'auto') {
       const wTemp = t.wallpaper;
       if (wTemp.type === 'color' && wTemp.value && /^#[0-9a-fA-F]{6}$/.test(wTemp.value)) {
-        const hex = wTemp.value.replace('#', '');
-        const r = parseInt(hex.substr(0, 2), 16);
-        const g = parseInt(hex.substr(2, 2), 16);
-        const b = parseInt(hex.substr(4, 2), 16);
-        const yiq = ((r * 299) + (g * 587) + (b * 114)) / 1000;
-        mode = yiq < 128 ? "light" : "dark";
-      } else {
-        mode = "dark";
-      }
+        const hex = wTemp.value.replace('#', ''); const r = parseInt(hex.substr(0, 2), 16); const g = parseInt(hex.substr(2, 2), 16); const b = parseInt(hex.substr(4, 2), 16);
+        mode = ((r * 299) + (g * 587) + (b * 114)) / 1000 < 128 ? "light" : "dark";
+      } else mode = "dark";
     }
     document.documentElement.setAttribute("data-text-mode", mode);
-    if (mode === 'custom') {
-      document.documentElement.style.setProperty("--custom-text-color", t.customTextColor || "#2d2b28");
-    }
+    if (mode === 'custom') document.documentElement.style.setProperty("--custom-text-color", t.customTextColor || "#2d2b28");
   }
   
-  document.getElementById("s-appName").oninput = e => { temp.appName = e.target.value || "API小仓库"; };
+  document.getElementById("s-appName").oninput = e => { temp.appName = e.target.value || "藏山"; };
   document.getElementById("s-proxyUrl").oninput = e => { temp.proxyUrl = e.target.value.trim(); };
   
   const preview = () => { 
-    const type = document.getElementById("s-wallType").value; 
-    const opacity = parseInt(document.getElementById("s-opacity").value, 10) / 100; 
-    const blur = parseInt(document.getElementById("s-blur").value, 10);
-    let value = ""; 
-    if (type === "color") { value = document.getElementById("s-wallColor").value; } 
-    else if (type === "image") { 
-      value = document.getElementById("s-wallValue").value.trim(); 
-      if (!value && temp.wallpaper.type === "image" && temp.wallpaper.value.startsWith('data:')) value = temp.wallpaper.value; 
-    } 
+    const type = document.getElementById("s-wallType").value; const opacity = parseInt(document.getElementById("s-opacity").value, 10) / 100; const blur = parseInt(document.getElementById("s-blur").value, 10);
+    let value = ""; if (type === "color") value = document.getElementById("s-wallColor").value; else if (type === "image") { value = document.getElementById("s-wallValue").value.trim(); if (!value && temp.wallpaper.type === "image" && temp.wallpaper.value.startsWith('data:')) value = temp.wallpaper.value; } 
     temp.wallpaper = { type, value, opacity, blur }; 
-    
     const el = document.getElementById("wallpaper");
-    let css = "transparent";
-    if (type === "color" && value) css = value;
-    else if (type === "image" && value) css = `url("${value}") center/cover no-repeat`;
-    el.style.background = css;
-    el.style.filter = blur > 0 ? `blur(${blur}px)` : "none";
-    el.style.transform = blur > 0 ? `scale(${1 + blur/100})` : "scale(1)";
+    el.style.background = type === "color" && value ? value : type === "image" && value ? `url("${value}") center/cover no-repeat` : "transparent";
+    el.style.filter = blur > 0 ? `blur(${blur}px)` : "none"; el.style.transform = blur > 0 ? `scale(${1 + blur/100})` : "scale(1)";
     document.documentElement.style.setProperty("--card-opacity", String(opacity));
-    
     if (temp.textMode === 'auto') applyTempTextColor(temp);
-
-    const pv = document.getElementById("wallPreview"); 
-    let pvCss = "transparent"; 
-    if (type === "color") pvCss = value || "transparent"; 
-    else if (type === "image") pvCss = value ? `url("${value}") center/cover no-repeat` : "transparent"; 
-    pv.style.background = pvCss; 
+    const pv = document.getElementById("wallPreview"); pv.style.background = type === "color" ? (value || "transparent") : type === "image" ? (value ? `url("${value}") center/cover no-repeat` : "transparent") : "transparent"; 
   };
   
   const typeSel = document.getElementById("s-wallType"); 
-  typeSel.onchange = () => { 
-    const t = typeSel.value; 
-    document.getElementById("colorField").style.display = t === "color" ? "block" : "none"; 
-    document.getElementById("valueField").style.display = t === "image" ? "block" : "none"; 
-    preview(); 
-  };
-  const colorInput = document.getElementById("s-wallColor"); 
-  colorInput.oninput = preview; 
-  colorInput.onchange = preview; 
+  typeSel.onchange = () => { const t = typeSel.value; document.getElementById("colorField").style.display = t === "color" ? "block" : "none"; document.getElementById("valueField").style.display = t === "image" ? "block" : "none"; preview(); };
+  const colorInput = document.getElementById("s-wallColor"); colorInput.oninput = preview; colorInput.onchange = preview; 
   document.querySelectorAll("#presetColors .preset-color").forEach(el => { el.onclick = () => { colorInput.value = el.dataset.color; preview(); }; });
   document.getElementById("s-wallValue").oninput = preview;
+  
   document.getElementById("s-wallFile").onchange = e => { 
-    const file = e.target.files[0]; if(!file) return; 
-    const reader = new FileReader(); 
-    reader.onload = (ev) => { 
-      const img = new Image(); 
-      img.onload = () => { 
-        const canvas = document.createElement("canvas"); 
-        const ctx = canvas.getContext("2d"); 
-        const MAX = 1280; 
-        let w = img.width, h = img.height; 
-        if (w > h) { if (w > MAX) { h *= MAX / w; w = MAX; } } else { if (h > MAX) { w *= MAX / h; h = MAX; } } 
-        canvas.width = w; canvas.height = h; ctx.drawImage(img, 0, 0, w, h); 
-        let q = 0.7; let d = canvas.toDataURL("image/jpeg", q); 
-        while (d.length > 400000 && q > 0.3) { q -= 0.1; d = canvas.toDataURL("image/jpeg", q); } 
-        document.getElementById("s-wallValue").value = d; preview(); 
-      }; 
-      img.src = ev.target.result; 
-    }; 
-    reader.readAsDataURL(file); 
+    const file = e.target.files[0]; if(!file) return; const reader = new FileReader(); 
+    reader.onload = (ev) => { const img = new Image(); img.onload = () => { const canvas = document.createElement("canvas"); const ctx = canvas.getContext("2d"); const MAX = 1280; let w = img.width, h = img.height; if (w > h) { if (w > MAX) { h *= MAX / w; w = MAX; } } else { if (h > MAX) { w *= MAX / h; h = MAX; } } canvas.width = w; canvas.height = h; ctx.drawImage(img, 0, 0, w, h); let q = 0.7; let d = canvas.toDataURL("image/jpeg", q); while (d.length > 400000 && q > 0.3) { q -= 0.1; d = canvas.toDataURL("image/jpeg", q); } document.getElementById("s-wallValue").value = d; preview(); }; img.src = ev.target.result; }; reader.readAsDataURL(file); 
   };
   document.getElementById("s-blur").oninput = e => { document.getElementById("blurVal").textContent = e.target.value + "px"; preview(); };
-  document.getElementById("s-opacity").oninput = e => { document.getElementById("opVal").textContent = e.target.value + "%"; preview(); }; 
-  preview();
+  document.getElementById("s-opacity").oninput = e => { document.getElementById("opVal").textContent = e.target.value + "%"; preview(); }; preview();
   
   document.getElementById("s-export").onclick = () => { 
     const includeTokens = document.getElementById("s-exportTokens").checked; 
     const sites = state.sites.map(x => { const copy = { ...x }; if (!includeTokens) { copy.accessToken = ""; copy.userId = ""; } return copy; }); 
-    const data = { app: "API小仓库", version: 1, exportedAt: new Date().toISOString(), includesTokens: includeTokens, settings: temp, sites }; 
+    const data = { app: "藏山", version: 1, exportedAt: new Date().toISOString(), includesTokens: includeTokens, settings: temp, sites }; 
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }); 
-    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "api-xiaocangku-backup-" + todayStr() + ".json"; a.click(); URL.revokeObjectURL(a.href); 
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "cangshan-backup-" + todayStr() + ".json"; a.click(); URL.revokeObjectURL(a.href); 
     toast(includeTokens ? "已导出（含令牌）" : "已导出（不含令牌）"); 
   };
   
   document.getElementById("s-import").onclick = () => document.getElementById("s-file").click();
-  
   document.getElementById("s-file").onchange = e => { 
-    const f = e.target.files[0]; if (!f) return; 
-    const reader = new FileReader(); 
+    const f = e.target.files[0]; if (!f) return; const reader = new FileReader(); 
     reader.onload = () => { 
       try { 
-        const data = JSON.parse(reader.result); 
-        if (!Array.isArray(data.sites)) throw new Error("格式不对"); 
-        if (!confirm(`导入 ${data.sites.length} 个站点，合并到现有列表？`)) return; 
-        
-        let preservedTokensCount = 0;
-
-        data.sites.forEach(x => { 
-          if (!x.id) x.id = uid(); 
-          const idx = state.sites.findIndex(y => y.id === x.id); 
-          if (idx >= 0) {
-            const oldSite = state.sites[idx];
-            if (!x.accessToken && oldSite.accessToken) { x.accessToken = oldSite.accessToken; preservedTokensCount++; }
-            if (!x.userId && oldSite.userId) { x.userId = oldSite.userId; }
-            state.sites[idx] = x; 
-          } else {
-            state.sites.push(x); 
-          }
-        }); 
-        
+        const data = JSON.parse(reader.result); if (!Array.isArray(data.sites)) throw new Error("格式不对"); if (!confirm(`导入 ${data.sites.length} 个站点？`)) return; 
+        let preservedTokensCount = 0; data.sites.forEach(x => { if (!x.id) x.id = uid(); const idx = state.sites.findIndex(y => y.id === x.id); if (idx >= 0) { const oldSite = state.sites[idx]; if (!x.accessToken && oldSite.accessToken) { x.accessToken = oldSite.accessToken; preservedTokensCount++; } if (!x.userId && oldSite.userId) { x.userId = oldSite.userId; } state.sites[idx] = x; } else { state.sites.push(x); } }); 
         if (data.settings) { state.settings = Object.assign(state.settings, data.settings); store.saveSettings(state.settings); } 
-        store.saveSites(state.sites); 
-        closeModal(); 
-        applyTheme(); applyWallpaper(); renderGroupFilter(); renderTagFilter(); renderList(); renderRegistry(); 
-        
-        let msg = "导入完成";
-        if (preservedTokensCount > 0) msg += `（保留了 ${preservedTokensCount} 个原有令牌）`;
-        toast(msg); 
-      } catch (err) { 
-        toast("导入失败：" + err.message); 
-      } 
-    }; 
-    reader.readAsText(f); 
+        store.saveSites(state.sites); closeModal(); applyTheme(); applyWallpaper(); renderGroupFilter(); renderTagFilter(); renderList(); renderRegistry(); 
+        toast("导入完成" + (preservedTokensCount > 0 ? `（保留 ${preservedTokensCount} 个令牌）` : "")); 
+      } catch (err) { toast("导入失败：" + err.message); } 
+    }; reader.readAsText(f); 
   };
 
-  document.getElementById("s-clear-data").onclick = () => {
-    if (confirm("⚠️ 警告：这将永久删除你所有的站点、余额、设置和令牌！建议先导出备份。确定要清空吗？")) {
-      localStorage.clear();
-      if ('caches' in window) {
-        caches.keys().then(names => {
-          for (let name of names) caches.delete(name);
-        });
-      }
-      window.location.reload();
+  document.getElementById("s-clear-data").onclick = () => { if (confirm("⚠️ 警告：将永久删除所有数据！确定？")) { localStorage.clear(); if ('caches' in window) { caches.keys().then(names => { for (let name of names) caches.delete(name); }); } window.location.reload(); } };
+
+  document.getElementById("s-close").onclick = () => { currentSettingsTemp = null; applyTheme(); applyWallpaper(); closeModal(true); };
+  document.getElementById("s-save").onclick = () => { state.settings = temp; store.saveSettings(state.settings); currentSettingsTemp = null; applyTheme(); applyWallpaper(); renderGroupFilter(); renderTagFilter(); renderList(); closeModal(true); toast("保存成功"); };
+
+  let clickCount = 0; let clickTimer = null;
+  document.getElementById("hiddenVersionTrigger").onclick = () => {
+    clickCount++; clearTimeout(clickTimer); clickTimer = setTimeout(() => { clickCount = 0; }, 1000); 
+    if (clickCount >= 5) {
+      clickCount = 0; const currentOverride = localStorage.getItem('axc_registry_override') || '';
+      showModal(`
+        <h3>开发者环境切换</h3>
+        <div style="font-size:13px; margin-bottom:12px; line-height:1.6;">当前拉取地址：<br><span style="color:var(--accent); word-break:break-all;">${currentOverride || '默认（正式环境）'}</span></div>
+        <div class="field"><label>自定义测试地址（清空并保存则恢复正式环境）</label><input type="text" id="dev-env-url" value="${currentOverride}" placeholder="填写测试环境地址" style="width:100%; padding:8px; border:1.5px solid var(--border); border-radius:6px;"></div>
+        <div class="btn-row" style="margin-top:20px;"><button class="btn" onclick="closeModal(true)">取消</button><button class="btn primary" id="btnSaveDevEnv">保存并刷新</button></div>
+      `);
+      document.getElementById("btnSaveDevEnv").onclick = () => {
+        const newUrl = document.getElementById("dev-env-url").value.trim();
+        if (newUrl) { localStorage.setItem('axc_registry_override', newUrl); toast("已切至测试环境"); } else { localStorage.removeItem('axc_registry_override'); toast("已恢复正式环境"); }
+        setTimeout(() => window.location.reload(), 1000);
+      };
     }
-  };
-
-  document.getElementById("s-close").onclick = () => {
-    currentSettingsTemp = null;
-    applyTheme(); 
-    applyWallpaper();
-    closeModal();
-  };
-  
-  document.getElementById("s-save").onclick = () => {
-    state.settings = temp;
-    store.saveSettings(state.settings);
-    currentSettingsTemp = null;
-    applyTheme(); 
-    applyWallpaper();
-    renderGroupFilter(); 
-    renderTagFilter(); 
-    renderList(); 
-    closeModal();
-    toast("保存成功");
   };
 }
 
@@ -1422,114 +1404,57 @@ function openManageSettings(type, tempSettings) {
   const isGroup = type === 'group';
   const list = isGroup ? tempSettings.groups : tempSettings.tags;
   const title = isGroup ? '管理分组' : '管理标签';
-  
-  const listHtml = list.map((item, i) => `
-    <div class="manage-item">
-      <span>${item}</span>
-      <button onclick="deleteManageItemSettings('${type}', ${i})">删除</button>
-    </div>
-  `).join("");
-
+  const listHtml = list.map((item, i) => `<div class="manage-item"><span>${item}</span><button onclick="deleteManageItemSettings('${type}', ${i})">删除</button></div>`).join("");
   showModal(`
     <h3>${title}</h3>
-    <div class="field">
-      <div style="display:flex; gap:8px;">
-        <input type="text" id="m-new-name" placeholder="输入新名称..." style="flex:1;">
-        <button class="btn primary" style="width:80px;" onclick="addManageItemSettings('${type}')">+ 添加</button>
-      </div>
-    </div>
+    <div class="field"><div style="display:flex; gap:8px;"><input type="text" id="m-new-name" placeholder="输入新名称..." style="flex:1;"><button class="btn primary" style="width:80px;" onclick="addManageItemSettings('${type}')">+ 添加</button></div></div>
     <div class="manage-list">${listHtml || '<div style="text-align:center;color:#999;padding:10px;">暂无数据</div>'}</div>
-    <div class="btn-row" style="border:none;margin-top:20px;">
-      <button class="btn" id="btnManageClose">关闭</button>
-    </div>
+    <div class="btn-row" style="border:none;margin-top:20px;"><button class="btn" id="btnManageClose">关闭</button></div>
   `);
-  
   window._tempManageSettings = tempSettings;
-  document.getElementById("btnManageClose").onclick = () => {
-    openSettings(); 
-  };
+  document.getElementById("btnManageClose").onclick = () => { openSettings(); };
 }
 
 window.addManageItemSettings = (type) => {
-  const val = document.getElementById("m-new-name").value.trim();
-  if (!val) return;
-  const temp = window._tempManageSettings;
-  const list = type === 'group' ? temp.groups : temp.tags;
+  const val = document.getElementById("m-new-name").value.trim(); if (!val) return;
+  const temp = window._tempManageSettings; const list = type === 'group' ? temp.groups : temp.tags;
   if (list.includes(val)) return alert("该项已存在！");
-  
-  list.push(val);
-  openManageSettings(type, temp);
+  list.push(val); openManageSettings(type, temp);
 };
 
 window.deleteManageItemSettings = (type, index) => {
-  const temp = window._tempManageSettings;
-  const isGroup = type === 'group';
-  const list = isGroup ? temp.groups : temp.tags;
-  const itemName = list[index];
-  
+  const temp = window._tempManageSettings; const isGroup = type === 'group'; const list = isGroup ? temp.groups : temp.tags; const itemName = list[index];
   if (isGroup) {
     const usedSites = state.sites.filter(s => s.group === itemName);
     if (usedSites.length > 0) {
       const otherGroups = temp.groups.filter(g => g !== itemName);
-      const optionsHtml = otherGroups.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join("");
-      
       showModal(`
         <h3>转移站点并删除分组</h3>
-        <div style="font-size:13px; margin-bottom:12px; color:var(--text-2); line-height:1.6;">
-          该分组下有 <b>${usedSites.length}</b> 个站点正在使用。<br>
-          请选择要将这些站点转移到哪个分组：
-        </div>
-        <div class="field" style="margin-top:12px;">
-          <input type="text" id="transfer-target-group" list="transferGroupList" placeholder="选择或输入新的分组名称" value="${otherGroups[0] || ''}" style="width:100%; padding:10px; border:1.5px solid var(--border); border-radius:6px;">
-          <datalist id="transferGroupList">${otherGroups.map(g => `<option value="${esc(g)}">`).join("")}</datalist>
-          <div class="hint" style="margin-top:6px; font-size:12px; color:var(--text-2);">输入不存在的名称将自动新建该分组。</div>
-        </div>
-        <div class="btn-row" style="margin-top:20px;">
-          <button class="btn" id="btnTransferCancel">取消</button>
-          <button class="btn primary" id="btnTransferConfirm">确认转移并删除</button>
-        </div>
+        <div style="font-size:13px; margin-bottom:12px; color:var(--text-2); line-height:1.6;">该分组下有 <b>${usedSites.length}</b> 个站点正在使用。<br>请选择要将这些站点转移到哪个分组：</div>
+        <div class="field" style="margin-top:12px;"><input type="text" id="transfer-target-group" list="transferGroupList" placeholder="选择或输入新的分组名称" value="${otherGroups[0] || ''}" style="width:100%; padding:10px; border:1.5px solid var(--border); border-radius:6px;"><datalist id="transferGroupList">${otherGroups.map(g => `<option value="${esc(g)}">`).join("")}</datalist></div>
+        <div class="btn-row" style="margin-top:20px;"><button class="btn" id="btnTransferCancel">取消</button><button class="btn primary" id="btnTransferConfirm">确认转移并删除</button></div>
       `);
-      
       document.getElementById("btnTransferCancel").onclick = () => openManageSettings(type, temp);
       document.getElementById("btnTransferConfirm").onclick = () => {
         const targetGroup = document.getElementById("transfer-target-group").value.trim();
         if (!targetGroup) { toast("请选择或输入目标分组"); return; }
-        
-        usedSites.forEach(s => { s.group = targetGroup; });
-        store.saveSites(state.sites); 
-        
-        if (!temp.groups.includes(targetGroup)) {
-          temp.groups.push(targetGroup);
-        }
-        
-        const realIndex = temp.groups.indexOf(itemName);
-        if (realIndex > -1) temp.groups.splice(realIndex, 1);
-        
-        renderList();
-        openManageSettings(type, temp);
-        toast("已成功转移站点并删除分组");
+        usedSites.forEach(s => { s.group = targetGroup; }); store.saveSites(state.sites); 
+        if (!temp.groups.includes(targetGroup)) temp.groups.push(targetGroup);
+        const realIndex = temp.groups.indexOf(itemName); if (realIndex > -1) temp.groups.splice(realIndex, 1);
+        renderList(); openManageSettings(type, temp); toast("已成功转移站点并删除分组");
       };
       return;
     }
   }
-  
   const usedCount = state.sites.filter(s => s.tags && s.tags.includes(itemName)).length;
   let confirmMsg = `确定删除 ${isGroup ? '分组' : '标签'}「${itemName}」？`;
-  if (!isGroup && usedCount > 0) {
-    confirmMsg = `该标签正在被 ${usedCount} 个站点使用。\n删除后，该标签将从这些站点中移除。\n确定删除吗？`;
-  }
+  if (!isGroup && usedCount > 0) confirmMsg = `该标签正在被 ${usedCount} 个站点使用。\n删除后将移除这些站点的标签。\n确定？`;
   if (!confirm(confirmMsg)) return;
-  
   list.splice(index, 1);
-  
   if (!isGroup) {
-    state.sites.forEach(s => {
-      if (s.tags) s.tags = s.tags.filter(t => t !== itemName);
-    });
-    store.saveSites(state.sites);
-    renderList(); 
+    state.sites.forEach(s => { if (s.tags) s.tags = s.tags.filter(t => t !== itemName); });
+    store.saveSites(state.sites); renderList(); 
   }
-  
   openManageSettings(type, temp);
 };
 
@@ -1538,12 +1463,7 @@ function getContactHtml() {
   if (Array.isArray(REGISTRY.contact)) {
     REGISTRY.contact.forEach(c => {
       if (!c.label || !c.value) return;
-      let valHtml = '';
-      if (c.value.startsWith('http://') || c.value.startsWith('https://')) {
-        valHtml = `<a href="${esc(c.value)}" target="_blank">${esc(c.value)}</a> <button class="mini-btn" onclick="copyText('${esc(c.value)}')" style="padding:0 4px; font-size:11px;">复制</button>`;
-      } else {
-        valHtml = `${esc(c.value)} <button class="mini-btn" onclick="copyText('${esc(c.value)}')" style="padding:0 4px; font-size:11px;">复制</button>`;
-      }
+      let valHtml = (c.value.startsWith('http://') || c.value.startsWith('https://')) ? `<a href="${esc(c.value)}" target="_blank">${esc(c.value)}</a> <button class="mini-btn" onclick="copyText('${esc(c.value)}')" style="padding:0 4px; font-size:11px;">复制</button>` : `${esc(c.value)} <button class="mini-btn" onclick="copyText('${esc(c.value)}')" style="padding:0 4px; font-size:11px;">复制</button>`;
       html += `<div style="margin-bottom:4px;"><span style="color:var(--text-2);">${esc(c.label)}：</span>${valHtml}</div>`;
     });
   }
@@ -1554,9 +1474,7 @@ window.showContactModal = () => {
   const html = getContactHtml();
   showModal(`
     <h3>联系作者（设计者：漆岐）</h3>
-    <div style="font-size:13px; line-height:1.8; margin-bottom:16px;">
-      ${html || '<div style="color:#999;">暂未配置联系方式</div>'}
-    </div>
+    <div style="font-size:13px; line-height:1.8; margin-bottom:16px;">${html || '<div style="color:#999;">暂未配置联系方式</div>'}</div>
     <div class="btn-row"><button class="btn" onclick="closeModal()">关闭</button></div>
   `);
 };
@@ -1600,8 +1518,34 @@ function showTutorial() {
   `);
 }
 
-function showModal(html) { const mask = document.getElementById("modalMask"); document.getElementById("modalBox").innerHTML = html; mask.classList.add("show"); }
-function closeModal() { document.getElementById("modalMask").classList.remove("show"); document.getElementById("modalBox").innerHTML = ""; }
+function showModal(html) { 
+  const mask = document.getElementById("modalMask"); 
+  document.getElementById("modalBox").innerHTML = html; 
+  mask.classList.add("show"); 
+  if (!document.getElementById("s-save")) {
+    mask.style.background = "rgba(0,0,0,.3)";
+    mask.style.alignItems = "flex-end";
+    const box = document.getElementById("modalBox");
+    box.style.borderRadius = "12px 12px 0 0";
+    box.style.maxHeight = "88vh";
+    box.style.height = "auto";
+    box.style.padding = "16px";
+  }
+}
+function closeModal(isSettings = false) { 
+  const mask = document.getElementById("modalMask"); 
+  mask.classList.remove("show"); 
+  document.getElementById("modalBox").innerHTML = ""; 
+  if (isSettings) {
+    mask.style.background = "rgba(0,0,0,.3)";
+    mask.style.alignItems = "flex-end";
+    const box = document.getElementById("modalBox");
+    box.style.borderRadius = "12px 12px 0 0";
+    box.style.maxHeight = "88vh";
+    box.style.height = "auto";
+    box.style.padding = "16px";
+  }
+}
 let toastTimer = null;
 function toast(msg) { const el = document.getElementById("toast"); el.textContent = msg; el.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), 1800); }
 
@@ -1609,11 +1553,8 @@ function bindEvents() {
   document.querySelectorAll(".nav-item").forEach(n => n.onclick = () => switchTab(n.dataset.tab));
   
   document.getElementById("btnNotice").onclick = () => {
-    const readList = store.getReadNotices();
-    const contactHtml = getContactHtml();
-    
+    const readList = store.getReadNotices(); const contactHtml = getContactHtml();
     let html = `<h3>公告</h3>`;
-    
     if (contactHtml) {
       html += `
         <div class="notice-contact" style="padding:0; overflow:hidden; margin-bottom:12px;">
@@ -1627,61 +1568,33 @@ function bindEvents() {
         </div>
       `;
     }
-
     let notices = (REGISTRY.notice || []).map((n, i) => ({ ...n, originalIndex: i }));
-    notices.sort((a, b) => {
-      const pinA = a.isPinned ? 1 : 0;
-      const pinB = b.isPinned ? 1 : 0;
-      if (pinA !== pinB) return pinB - pinA;
-      const dateComp = (b.date || "").localeCompare(a.date || "");
-      if (dateComp !== 0) return dateComp;
-      return b.originalIndex - a.originalIndex;
-    });
-
+    notices.sort((a, b) => { const pinA = a.isPinned ? 1 : 0; const pinB = b.isPinned ? 1 : 0; if (pinA !== pinB) return pinB - pinA; const dateComp = (b.date || "").localeCompare(a.date || ""); if (dateComp !== 0) return dateComp; return b.originalIndex - a.originalIndex; });
     const newReadList = [...readList];
     if (notices.length === 0) html += `<div class="empty" style="padding:20px;">暂无公告</div>`;
-    
     notices.forEach(n => { 
       const pinHtml = n.isPinned ? '<span style="background:var(--danger);color:#fff;font-size:10px;padding:2px 4px;border-radius:4px;">置顶</span>' : '';
-      const noticeId = n.date + "_" + n.title;
-      const isRead = readList.includes(noticeId);
-      if (!isRead) newReadList.push(noticeId);
+      const noticeId = n.date + "_" + n.title; const isRead = readList.includes(noticeId); if (!isRead) newReadList.push(noticeId);
       const expandedClass = isRead ? "" : "expanded";
-      
       html += `<div class="notice-card ${expandedClass}" data-id="${esc(noticeId)}">
         <div class="notice-header">
           <div class="left-part">${pinHtml}<span class="notice-title">${esc(n.title)}</span></div>
-          <div style="display:flex; align-items:center; gap:8px;">
-            <span class="notice-date">${esc(n.date)}</span><span class="notice-arrow">▼</span>
-          </div>
+          <div style="display:flex; align-items:center; gap:8px;"><span class="notice-date">${esc(n.date)}</span><span class="notice-arrow">▼</span></div>
         </div>
         <div class="notice-content">${linkify(n.content)}</div>
       </div>`; 
     });
-    
     html += `<div class="btn-row"><button class="btn" id="btnCloseNotice">关闭</button></div>`;
     showModal(html); 
     
     if (document.getElementById("contactToggle")) {
       document.getElementById("contactToggle").onclick = () => {
-        const body = document.getElementById("contactBody");
-        const arrow = document.getElementById("contactArrow");
-        if (body.style.display === "none") {
-          body.style.display = "block";
-          arrow.style.transform = "rotate(0deg)";
-        } else {
-          body.style.display = "none";
-          arrow.style.transform = "rotate(-90deg)";
-        }
+        const body = document.getElementById("contactBody"); const arrow = document.getElementById("contactArrow");
+        if (body.style.display === "none") { body.style.display = "block"; arrow.style.transform = "rotate(0deg)"; } else { body.style.display = "none"; arrow.style.transform = "rotate(-90deg)"; }
       };
     }
-
-    document.querySelectorAll(".notice-header").forEach(header => { 
-      header.onclick = () => { header.parentElement.classList.toggle("expanded"); }; 
-    });
-    
-    store.saveReadNotices(newReadList);
-    document.getElementById("noticeBadge").style.display = "none";
+    document.querySelectorAll(".notice-header").forEach(header => { header.onclick = () => { header.parentElement.classList.toggle("expanded"); }; });
+    store.saveReadNotices(newReadList); document.getElementById("noticeBadge").style.display = "none";
     document.getElementById("btnCloseNotice").onclick = closeModal;
   };
 
@@ -1695,19 +1608,28 @@ function bindEvents() {
   document.getElementById("filterToggle").onclick = () => { state.settings.filterCollapsed = !state.settings.filterCollapsed; store.saveSettings(state.settings); updateFilterUI(); };
   document.getElementById("regFilterToggle").onclick = () => { state.settings.regFilterCollapsed = !state.settings.regFilterCollapsed; store.saveSettings(state.settings); updateRegFilterUI(); };
   document.getElementById("modelFilterToggle").onclick = () => { state.settings.modelFilterCollapsed = !state.settings.modelFilterCollapsed; store.saveSettings(state.settings); updateModelFilterUI(); };
+  
+  const starFilterEl = document.getElementById("modelStarFilter");
+  if (starFilterEl) {
+    starFilterEl.onclick = () => {
+      state.onlyStarred = !state.onlyStarred;
+      starFilterEl.className = `chip ${state.onlyStarred ? "active" : ""}`;
+      renderModelList();
+    };
+  }
+
   const panel = document.getElementById("registryPanel"); const entryBtn = document.getElementById("btnRegistry");
   entryBtn.onclick = () => { panel.hidden = !panel.hidden; if (panel.hidden) entryBtn.classList.remove("open"); else { entryBtn.classList.add("open"); renderRegistry(); } };
   document.getElementById("regClose").onclick = () => { panel.hidden = true; entryBtn.classList.remove("open"); renderRegistry(); };
   
   document.getElementById("modalMask").onclick = e => { 
     if (e.target.id === "modalMask") { 
-      if (document.getElementById("s-save")) {
-        currentSettingsTemp = null;
-        applyTheme(); applyWallpaper();
-      }
-      closeModal(); 
+      if (document.getElementById("s-save")) { currentSettingsTemp = null; applyTheme(); applyWallpaper(); closeModal(true); }
+      else closeModal(); 
     }
   };
+
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") fetchLatestRegistry(true); });
 }
 
 init();

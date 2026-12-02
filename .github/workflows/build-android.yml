@@ -1,0 +1,97 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - name: Checkout Source
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+
+    - name: Setup Java
+      uses: actions/setup-java@v4
+      with:
+        distribution: 'zulu'
+        java-version: '17'
+
+    - name: Install Capacitor
+      run: |
+        npm install
+
+    - name: Prepare Web Assets for Capacitor
+      run: |
+        mkdir -p www
+        cp index.html www/
+        cp manifest.json www/
+        cp sw.js www/
+        cp registry.json www/
+        cp -r css www/
+        cp -r js www/
+
+    - name: Add Android Platform and Sync
+      run: |
+        npx cap add android
+        npx cap sync android
+        npx capacitor-assets generate --android
+
+    # 👇 终极杀招：写入钥匙，并强行修改 Gradle 配置，指定死路径
+    - name: Force Fix Keystore and Gradle Config
+      run: |
+        CLEAN_BASE64=$(echo "${{ secrets.DEBUG_KEYSTORE_BASE64 }}" | tr -d '\n\r ')
+        
+        # 1. 把钥匙塞进工程目录
+        echo "$CLEAN_BASE64" | base64 -d > android/app/debug.keystore
+        
+        # 2. 用 Python 强行篡改 build.gradle 文件
+        python3 -c "
+        import re
+        with open('android/app/build.gradle', 'r') as f:
+            content = f.read()
+        
+        # 插入固定的签名配置
+        signing_config = '''
+        signingConfigs {
+            debug {
+                storeFile file('debug.keystore')
+                storePassword 'android'
+                keyAlias 'androiddebugkey'
+                keyPassword 'android'
+            }
+        }
+        buildTypes {
+            debug {
+                signingConfig signingConfigs.debug
+            }
+        '''
+        
+        # 把原来的 buildTypes 替换掉
+        content = re.sub(r'buildTypes\s*\{', signing_config, content, count=1)
+        
+        with open('android/app/build.gradle', 'w') as f:
+            f.write(content)
+        "
+
+    - name: Build Debug APK
+      run: |
+        cd android
+        chmod +x gradlew
+        ./gradlew assembleDebug
+
+    - name: Create Release
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: "v1.2.4"
+        name: "藏山 v1.2.4"
+        files: android/app/build/outputs/apk/debug/app-debug.apk
